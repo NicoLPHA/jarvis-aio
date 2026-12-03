@@ -609,9 +609,32 @@ def _needs_confirmation(hass, action, entity_id="") -> bool:
         return False
     try:
         from . import policy
-        return bool(policy.requires_confirmation(hass, svc[0], svc[1], entity_id))
+        if policy.requires_confirmation(hass, svc[0], svc[1], entity_id):
+            return True
     except Exception:
-        return False
+        return True
+    return _held_by_authority(hass, svc[0], svc[1], entity_id)
+
+
+def _held_by_authority(hass, domain: str, service: str, entity_id: str = "") -> bool:
+    """Whether the authority engine holds this action, whatever the voice-confirm
+    setting says. This is the second half of the gate ``control_device`` applies;
+    without it the fast-path could unlock a door the agent would refuse to.
+    Fails closed for anything above LOW risk."""
+    try:
+        from . import policy
+        if policy.classify(domain, service, entity_id)[0] == "low":
+            return False
+        from . import authority_bridge
+        allowed, decision = authority_bridge.enforced_decision(
+            hass, domain, service, legacy_ok=True, scope=entity_id,
+            intent=service.replace("_", " "))
+        # No decision means the engine faulted: hold rather than assume.
+        return decision is None or not allowed
+    except Exception as exc:
+        _LOGGER.warning("Local: authority check failed for %s.%s (%s); holding",
+                        domain, service, exc)
+        return True
 
 
 async def _seam_execute(hass, domain: str, service: str, data: dict, *,
@@ -624,6 +647,11 @@ async def _seam_execute(hass, domain: str, service: str, data: dict, *,
     False on failure exactly as the direct call's try/except did. Never raises."""
     entity_id = str(data.get("entity_id", "")) if isinstance(data, dict) else ""
     capability = f"{domain}.{service}"
+    # Last line of defence: every fast-path actuation passes through here.
+    if _held_by_authority(hass, domain, service, entity_id):
+        _LOGGER.warning("Local: %s on %s held by the authority engine",
+                        capability, entity_id)
+        return False
     try:
         from . import actuation
         areq = actuation.request(capability, entity_id, params=data,

@@ -3316,7 +3316,8 @@ def get_analyzer() -> PatternAnalyzer:
     return _ANALYZER
 
 
-async def install_approved_suggestion(hass, suggestion_id: int) -> dict:
+async def install_approved_suggestion(hass, suggestion_id: int, *,
+                                      unattended: bool = False) -> dict:
     """
     Close the pattern-engine loop (v6.52.0): approve a suggestion AND actually
     install its automation into Home Assistant, instead of only flagging it
@@ -3362,6 +3363,8 @@ async def install_approved_suggestion(hass, suggestion_id: int) -> dict:
             action=norm["action"],
             mode=norm.get("mode", "single"),
             validate=True,
+            # True when the AI approves; False for an administrator in the panel.
+            unattended=unattended,
         )
         if result.get("success"):
             # §7G: record approval + install ONLY now that the write succeeded.

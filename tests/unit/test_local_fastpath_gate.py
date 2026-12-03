@@ -50,10 +50,12 @@ def test_needs_confirmation_true_for_protected_when_enabled(load, monkeypatch):
     assert le._needs_confirmation(None, "open", "cover.garage") is True
 
 
-def test_needs_confirmation_false_when_disabled(load, monkeypatch):
+def test_unlock_stays_gated_when_confirmation_disabled(load, monkeypatch):
+    # The authority engine holds an unlock whatever the voice-confirm setting.
     le = load("local_engine")
     _install_vc(monkeypatch, protected=False)
-    assert le._needs_confirmation(None, "unlock", "lock.front") is False
+    assert le._needs_confirmation(None, "unlock", "lock.front") is True
+    assert le._needs_confirmation(None, "lock", "lock.front") is False
 
 
 def test_needs_confirmation_false_for_non_actuation(load, monkeypatch):
@@ -78,13 +80,13 @@ async def test_unlock_defers_to_agent_when_confirmation_enabled(load, monkeypatc
     assert h.service_calls == []                   # nothing actuated in the fast-path
 
 
-async def test_unlock_actuates_fast_when_confirmation_disabled(load, monkeypatch):
+async def test_unlock_defers_even_when_confirmation_disabled(load, monkeypatch):
     le = load("local_engine")
     _install_vc(monkeypatch, protected=False)
     h = _hass_with_lock()
     result = await le.try_local(h, "unlock the front door", "sir")
-    assert result is not None and result.handled
-    assert ("lock", "unlock", {"entity_id": "lock.front_door"}) in h.service_calls
+    assert result is None
+    assert h.service_calls == []
 
 
 async def test_bulk_unlock_defers_when_confirmation_enabled(load, monkeypatch):

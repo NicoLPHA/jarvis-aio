@@ -2519,7 +2519,7 @@ async def _exec_approve_suggestion(hass: HomeAssistant, args: dict) -> str:
     try:
         from .pattern_analyzer import install_approved_suggestion
         sid = int(args.get("suggestion_id", 0))
-        res = await install_approved_suggestion(hass, sid)
+        res = await install_approved_suggestion(hass, sid, unattended=True)
         return json.dumps(res)
     except Exception as exc:
         return json.dumps({"error": str(exc)})
@@ -2570,6 +2570,7 @@ async def _exec_create_automation(hass: HomeAssistant, args: dict) -> str:
             action=args.get("action"),
             mode=args.get("mode", "single"),
             validate=True,
+            unattended=True,
         )
         return json.dumps(result)
     except Exception as exc:

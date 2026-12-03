@@ -314,6 +314,7 @@ async def create_automation(
     mode: str = "single",
     validate: bool = False,
     install: bool = True,
+    unattended: bool = False,
 ) -> dict[str, Any]:
     """
     Create and register a new HA automation programmatically.
@@ -383,6 +384,25 @@ async def create_automation(
                 "invalid_entities": report["invalid_entities"],
                 "invalid_services": report["invalid_services"],
                 "semantic_errors": semantic,
+            }
+
+    # An install nobody reviews (the AI acting on its own) is limited to harmless
+    # actions: the automation would run later, outside every confirmation gate.
+    if unattended and install:
+        from . import unattended_guard
+        reasons = unattended_guard.review(hass, action)
+        if reasons:
+            _LOGGER.warning("JARVIS refused to install automation '%s' unattended: %s",
+                            alias, "; ".join(reasons))
+            return {
+                "success": False,
+                "needs_admin_review": True,
+                "error": "Not installed: this automation contains "
+                         + "; ".join(reasons)
+                         + ". JARVIS may not install that on its own. Tell the user "
+                           "to create it in Home Assistant, or to review and install "
+                           "it as an administrator from the JARVIS panel. Do not "
+                           "retry with a workaround.",
             }
 
     # Build the automation config. Strip any existing JARVIS branding so the id

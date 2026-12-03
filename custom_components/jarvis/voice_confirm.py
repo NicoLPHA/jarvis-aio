@@ -44,9 +44,31 @@ _LOGGER = logging.getLogger(__name__)
 _SENSITIVE = {
     ("lock", "unlock"),
     ("cover", "open"),            # garage doors are covers
+    # The service Home Assistant actually runs is ``cover.open_cover``; the
+    # other two can open a cover just as well.
+    ("cover", "open_cover"),
+    ("cover", "toggle"),
+    ("cover", "set_cover_position"),
+    ("lock", "open"),             # releases the latch on locks that support it
     ("alarm_control_panel", "alarm_disarm"),
     ("switch", "turn_off"),       # only when the switch is flagged security-ish
 }
+
+# Cover device classes that only shade or screen. Opening one gives nobody access,
+# so they are not confirmed. A cover without a device class stays protected.
+_COMFORT_COVERS = {"awning", "blind", "curtain", "shade", "shutter"}
+
+
+def is_comfort_cover(hass, entity_id: str) -> bool:
+    """True only when ``entity_id`` is a cover Home Assistant reports as a
+    blind, curtain or similar. Anything unknown is False."""
+    if not entity_id.startswith("cover."):
+        return False
+    try:
+        state = hass.states.get(entity_id)
+        return str(state.attributes.get("device_class") or "") in _COMFORT_COVERS
+    except Exception:
+        return False
 
 _YES = ["yes", "yeah", "yep", "do it", "confirm", "confirmed", "go ahead",
         "unlock it", "open it", "sure", "affirmative", "please do"]
@@ -93,6 +115,8 @@ def action_is_protected(hass, domain: str, service: str, entity_id: str = "") ->
     if (domain, service) == ("switch", "turn_off"):
         hay = entity_id.lower()
         return any(t in hay for t in ("alarm", "security", "camera", "lock"))
+    if domain == "cover" and is_comfort_cover(hass, entity_id):
+        return False
     return (domain, service) in _SENSITIVE
 
 

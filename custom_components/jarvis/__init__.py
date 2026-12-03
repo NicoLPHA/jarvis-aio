@@ -53,6 +53,12 @@ from .proactive_audio import (
 
 _LOGGER = logging.getLogger(__name__)
 
+# Services any signed-in household member may call. Everything else, including
+# any service added later, is limited to administrators.
+JARVIS_HOUSEHOLD_SERVICES = frozenset({
+    "add_reminder", "briefing", "nap", "shush", "unshush",
+})
+
 JARVIS_SERVICE_NAMES = (
     "analyze_camera",
     "analyze_on_event",
@@ -1491,6 +1497,14 @@ def _register_services(
             raise ValueError(f"Unlisted JARVIS service: {name}")
         if hass.services.has_service(DOMAIN, name):
             _LOGGER.debug("JARVIS service already registered: %s.%s", DOMAIN, name)
+            return
+        if name not in JARVIS_HOUSEHOLD_SERVICES:
+            # Home Assistant refuses these for non-administrator users. Calls
+            # without a user (automations, JARVIS itself) are unaffected.
+            from homeassistant.helpers.service import async_register_admin_service
+            async_register_admin_service(
+                hass, DOMAIN, name, handler,
+                schema=vol.Schema({}, extra=vol.ALLOW_EXTRA) if schema is None else schema)
             return
         if schema is None:
             hass.services.async_register(DOMAIN, name, handler)
