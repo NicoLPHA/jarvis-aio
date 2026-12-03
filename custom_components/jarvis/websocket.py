@@ -634,6 +634,7 @@ def _all_areas_with_anything(hass: HomeAssistant) -> list[str]:
 
 # ─── WebSocket command ───────────────────────────────────────────────────────
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_panel_data",
 })
@@ -1555,6 +1556,7 @@ async def _async_get_observer_stats(hass) -> dict:
 
 # ─── Activity log WebSocket command ──────────────────────────────────────────
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_activity_log",
     vol.Optional("hours", default=24): int,
@@ -2101,6 +2103,7 @@ async def ws_set_lockdown(
         connection.send_error(msg["id"], "lockdown_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_knowledge",
     vol.Optional("subject"): str,
@@ -2183,6 +2186,7 @@ async def ws_forget_knowledge(
         connection.send_error(msg["id"], "forget_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/root_cause",
     vol.Required("entity_id"): str,
@@ -2211,6 +2215,7 @@ async def ws_root_cause(
         connection.send_error(msg["id"], "root_cause_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/compute_camera_coverage",
     vol.Required("camera"): dict,
@@ -2340,6 +2345,7 @@ async def ws_update_config(
         connection.send_error(msg["id"], "update_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_enforcement",
 })
@@ -2395,6 +2401,7 @@ async def ws_set_enforcement(
         connection.send_error(msg["id"], "enforcement_set_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/floorplan_sources",
 })
@@ -2790,6 +2797,7 @@ def _get_runtime_str(hass: HomeAssistant, entry, key: str, default: str) -> str:
 
     return default# ─── Memory search WebSocket command ─────────────────────────────────────────
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/search_memory",
     vol.Required("query"): str,
@@ -2813,6 +2821,7 @@ async def ws_search_memory(
         connection.send_error(msg["id"], "search_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/briefings",
     vol.Optional("limit", default=10): int,
@@ -2849,6 +2858,7 @@ async def ws_get_briefings(
         connection.send_error(msg["id"], "briefings_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/area_lights",
     vol.Required("area_id"): str,
@@ -2897,6 +2907,7 @@ async def ws_area_lights(
         connection.send_error(msg["id"], "area_lights_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_debug_log",
 })
@@ -2910,6 +2921,7 @@ async def ws_get_debug_log(
     connection.send_result(msg["id"], {"entries": list(_DEBUG_LOG)})
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_calibration",
 })
@@ -2968,6 +2980,7 @@ async def ws_run_analysis(
         connection.send_result(msg["id"], {"ran": False, "error": str(exc)})
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_cognitive_status",
 })
@@ -3123,6 +3136,7 @@ def _snap_log(entity_id: str, msg: str) -> None:
     jarvis_log("CAMERA", f"{entity_id} snapshot: {msg}")
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/camera_snapshot",
     vol.Required("entity_id"): str,
@@ -3197,6 +3211,7 @@ async def ws_rename_camera(
         connection.send_error(msg["id"], "rename_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/biometrics",
     vol.Required("action"): vol.In(["status", "enable", "disable"]),
@@ -3244,6 +3259,7 @@ async def ws_biometrics(
         connection.send_error(msg["id"], "biometrics_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/energy",
     vol.Required("action"): vol.In(["status", "set_agency"]),
@@ -3283,6 +3299,7 @@ async def ws_energy(
         connection.send_error(msg["id"], "energy_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/hazard",
     vol.Required("action"): vol.In(["status", "scan"]),
@@ -3309,6 +3326,7 @@ async def ws_hazard(
         connection.send_error(msg["id"], "hazard_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/mode",
     vol.Required("action"): vol.In(["status", "set"]),
@@ -3347,6 +3365,7 @@ async def ws_mode(
         connection.send_error(msg["id"], "mode_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/intrusion",
     vol.Required("action"): vol.In(["status", "dismiss", "acknowledge",
@@ -3412,6 +3431,7 @@ async def ws_intrusion(
         connection.send_error(msg["id"], "intrusion_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/faces",
     vol.Optional("action"): vol.In(
@@ -3557,6 +3577,7 @@ def _read_reference_data_url(name: str) -> Optional[str]:
         return None
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/face_reference",
     vol.Required("name"): str,
@@ -3580,6 +3601,7 @@ async def ws_face_reference(
         connection.send_error(msg["id"], "face_reference_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/voices",
     vol.Optional("action"): vol.In(["list", "enroll", "identify", "forget"]),
@@ -3666,6 +3688,7 @@ def _voice_profiles_summary() -> list:
         return []
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/mutes",
     vol.Optional("action"): vol.In(["list", "mute", "unmute", "clear"]),
@@ -3728,6 +3751,7 @@ async def ws_voice_confirm_test(
         connection.send_error(msg["id"], "test_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/announce",
     vol.Required("message"): str,
@@ -3783,6 +3807,7 @@ async def ws_announce(
         connection.send_error(msg["id"], "announce_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/diagnostics",
 })
@@ -3804,6 +3829,7 @@ async def ws_diagnostics(
         connection.send_error(msg["id"], "diagnostics_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/download_diagnostics",
 })
@@ -3833,6 +3859,7 @@ async def ws_download_diagnostics(
         connection.send_error(msg["id"], "diagnostics_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/semantic_search",
     vol.Required("action"): vol.In(["status", "enable", "disable", "test"]),
@@ -3892,6 +3919,7 @@ async def ws_semantic_search(
         connection.send_error(msg["id"], "semantic_search_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/documents",
     vol.Required("action"): vol.In(["status", "ingest", "search", "upload",
@@ -3952,6 +3980,7 @@ async def ws_documents(
         connection.send_error(msg["id"], "documents_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/mmwave_overview",
 })
@@ -4083,6 +4112,7 @@ async def ws_camera_location(
         connection.send_error(msg["id"], "camera_location_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/camera_diagnostics",
     vol.Optional("entity_id"): str,
@@ -4138,6 +4168,7 @@ async def ws_camera_diagnostics(
         connection.send_error(msg["id"], "camera_diag_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_area_sparklines",
 })
@@ -4226,6 +4257,7 @@ async def ws_goal_action(
         connection.send_error(msg["id"], "goal_action_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_person_routines",
 })

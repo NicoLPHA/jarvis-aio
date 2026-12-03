@@ -17,7 +17,7 @@ const COMPONENT = path.resolve(__dirname, "..", "custom_components", "jarvis", "
 const dom = new JSDOM("<!DOCTYPE html><body></body>", { url: "http://localhost/", pretendToBeVisual: true });
 const { window } = dom;
 global.window = window; global.document = window.document;
-["HTMLElement", "customElements", "Node", "Event", "CustomEvent", "requestAnimationFrame", "cancelAnimationFrame"].forEach(k => { if (window[k]) global[k] = window[k]; });
+["HTMLElement", "customElements", "Node", "Event", "CustomEvent", "MutationObserver", "requestAnimationFrame", "cancelAnimationFrame"].forEach(k => { if (window[k]) global[k] = window[k]; });
 
 window.eval(fs.readFileSync(COMPONENT, "utf8"));
 
@@ -76,11 +76,12 @@ const _guests = [{ name: "Bob", note: "best friend; fine here alone" }];   // #5
 let _guestNotesInContext = true;                                          // #549 privacy toggle
 const _faceRefs = [];
 const _mutedEntities = ["binary_sensor.lounge_window"];
-const _intrSnap = { url: "/local/jarvis/intrusion/intrusion_dining_room_1730000000.jpg", camera: "camera.dining_room", ts: 1730000000, path: "/config/www/jarvis/intrusion/x.jpg" };
+const _intrSnap = { url: "/api/jarvis/snapshot/intrusion/intrusion_dining_room_1730000000.jpg", camera: "camera.dining_room", ts: 1730000000, path: "/config/www/jarvis/intrusion/x.jpg" };
 const hass = {
   config: { location_name: "Springfield IL", latitude: 39.78, longitude: -89.65 },
   states: { "assist_satellite.a": { state: "idle", attributes: {} }, "camera.front": { attributes: { access_token: "tok123" } }, "camera.back": { attributes: { access_token: "tok456" } }, "media_player.kitchen": { state: "idle", attributes: { friendly_name: "Kitchen" } } },
   callWS: async (m) => {
+    if (m.type === "auth/sign_path") return { path: m.path + "?authSig=test" };
     if (m.type === "jarvis/get_panel_data") return PANEL;
     if (m.type === "jarvis/get_activity_log") return { entries: [
       { ts: "08:59", urgency: "low", tag: "OBS", msg: "motion in kitchen" },
@@ -138,7 +139,7 @@ const hass = {
       if (m.action === "log") return { events: [
         { id: "evt_1", ts: 1786000000, kind: "confirmed", reason: "person on camera",
           breach: "kitchen window", breach_area: "kitchen", camera: "camera.kitchen",
-          snapshot_url: "/local/jarvis/intrusion/a.jpg", label: null },
+          snapshot_url: "/api/jarvis/snapshot/intrusion/a.jpg", label: null },
         { id: "evt_2", ts: 1785999000, kind: "unresolved", reason: "no response",
           breach: "kitchen window", breach_area: "kitchen", snapshot_url: "", label: "false" },
       ], learning: { events: 2, labeled: 1, patterns: {}, damped_patterns: ["kitchen|4"], min_false_to_damp: 3 } };
@@ -246,7 +247,7 @@ const hass = {
         references: _faceRefs.slice(),
         llm_face_recognition: true,
         recent: [
-          { name: "Sam", camera_entity: "camera.front", camera: "front_door", confidence: 94.0, age_seconds: 20, is_unknown: false, is_resident: _residents.includes("Sam"), snapshot_url: "/local/jarvis/faces/sam.jpg", is_low_confidence: false, source: "recent_cache" },
+          { name: "Sam", camera_entity: "camera.front", camera: "front_door", confidence: 94.0, age_seconds: 20, is_unknown: false, is_resident: _residents.includes("Sam"), snapshot_url: "/api/jarvis/snapshot/faces/sam.jpg", is_low_confidence: false, source: "recent_cache" },
           { name: "Quentin", camera_entity: "camera.front", camera: "front_door", confidence: 88.0, age_seconds: 90, is_unknown: false, is_resident: _residents.includes("Quentin"), snapshot_url: null, is_low_confidence: false, source: "recent_cache" },
           { name: "Lee", camera_entity: "camera.back", camera: "backyard", confidence: 55.0, age_seconds: 120, is_unknown: false, is_resident: false, snapshot_url: null, is_low_confidence: true, source: "llm_guess" },
           { name: "Unknown", camera_entity: "camera.back", camera: "backyard", confidence: 0.0, age_seconds: 300, is_unknown: true, is_resident: false, is_low_confidence: false, source: "frigate_sensor" },
@@ -1184,7 +1185,7 @@ setTimeout(async () => {
     ["resident card badges the resident", /faces-badge resident/.test(_samCard?.innerHTML || "")],
     // Phase 2: a pinned recognition-time snapshot is shown directly, no live fetch.
     ["resident card uses the pinned recognition-time snapshot",
-      !!_samImg && _samImg.getAttribute("src") === "/local/jarvis/faces/sam.jpg"
+      !!_samImg && _samImg.getAttribute("src") === "/api/jarvis/snapshot/faces/sam.jpg?authSig=test"
       && !_samCard.querySelector("img[data-faces-cam]")],
     // A face with no pin falls back to the live camera frame via WS.
     ["un-pinned face falls back to a live camera snapshot", !!_quentinImg],

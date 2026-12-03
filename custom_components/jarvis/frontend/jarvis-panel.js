@@ -1615,6 +1615,11 @@ class JarvisPanel extends HTMLElement {
   constructor() {
     super();
     this.attachShadow({ mode: "open" });
+    this._signedSnaps = new Map();
+    if (typeof MutationObserver !== "undefined") {
+      new MutationObserver(() => this._signSnapshots())
+        .observe(this.shadowRoot, { childList: true, subtree: true });
+    }
     this._hass = null;
     this._narrow = false;
     this._roomRotationIdx = 0;
@@ -1704,6 +1709,26 @@ class JarvisPanel extends HTMLElement {
     }
   }
   set route(route) { this._route = route; }
+
+  // Snapshots need authentication, which an <img> cannot send: ask Home
+  // Assistant for a short-lived signed URL for each one.
+  _signSnapshots() {
+    if (!this._hass || !this.shadowRoot || !this.shadowRoot.querySelectorAll) return;
+    this.shadowRoot.querySelectorAll("img[data-jsnap]:not([src])").forEach(async (img) => {
+      const path = img.getAttribute("data-jsnap");
+      if (!path.startsWith("/api/jarvis/snapshot/")) { img.src = path; return; }
+      let hit = this._signedSnaps.get(path);
+      if (!hit || Date.now() - hit.at > 240000) {
+        hit = { at: Date.now(), url: this._hass.callWS({ type: "auth/sign_path", path, expires: 600 }) };
+        this._signedSnaps.set(path, hit);
+      }
+      try {
+        img.src = (await hit.url).path;
+      } catch (e) {
+        this._signedSnaps.delete(path);
+      }
+    });
+  }
 
   connectedCallback() {
     // v6 aesthetic: load the panel's typefaces at document level (shadow DOM
@@ -10069,7 +10094,7 @@ ${this._renderExcludedEntities(d)}
     if (snap && snap.url) {
       const when = snap.ts ? new Date(snap.ts * 1000).toLocaleString() : "";
       html += `<div class="intr-snap">
-        <img src="${this._esc(snap.url)}" alt="intrusion snapshot" class="intr-img" />
+        <img data-jsnap="${this._esc(snap.url)}" alt="intrusion snapshot" class="intr-img" />
         <div class="intr-snap-meta">${this._esc((snap.camera || "").replace("camera.", "").replace(/_/g, " "))} · ${this._esc(when)}</div>
       </div>`;
     } else {
@@ -10184,7 +10209,7 @@ ${this._renderExcludedEntities(d)}
           <span class="ilog-when">${this._esc(when)}</span>
         </div>
         <div class="ilog-what">${this._esc(e.breach || e.camera || "activity")}${e.reason ? " — " + this._esc(e.reason) : ""}</div>
-        ${e.snapshot_url ? `<img class="ilog-snap" src="${this._esc(e.snapshot_url)}" alt="snapshot">` : ""}
+        ${e.snapshot_url ? `<img class="ilog-snap" data-jsnap="${this._esc(e.snapshot_url)}" alt="snapshot">` : ""}
         <div class="ilog-actions">
           <button class="ilog-btn ilog-real ${label === "real" ? "ilog-on" : ""}" data-label="real">REAL</button>
           <button class="ilog-btn ilog-false ${label === "false" ? "ilog-on" : ""}" data-label="false">FALSE ALARM</button>
@@ -10887,7 +10912,7 @@ ${this._renderExcludedEntities(d)}
     // reference photo the user uploaded (#394: it must actually show up) → a
     // live frame from the camera that saw them → an initial-letter avatar.
     const thumb = snapshot_url
-      ? `<img class="faces-thumb-img" src="${this._esc(snapshot_url)}" alt="${safe}"/>`
+      ? `<img class="faces-thumb-img" data-jsnap="${this._esc(snapshot_url)}" alt="${safe}"/>`
       : (has_ref && ref_name)
         ? `<img class="faces-thumb-img" data-faces-refimg="${this._esc(ref_name)}" alt="${safe}" style="display:none"/><div class="faces-thumb-ph">${initial}</div>`
         : camera_entity

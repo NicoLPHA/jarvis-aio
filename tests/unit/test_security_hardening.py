@@ -10,8 +10,8 @@ import pytest
 
 from fakes import FakeHass
 
-_INIT = (pathlib.Path(__file__).resolve().parents[2]
-         / "custom_components" / "jarvis" / "__init__.py").read_text(encoding="utf-8")
+_COMP = pathlib.Path(__file__).resolve().parents[2] / "custom_components" / "jarvis"
+_INIT = (_COMP / "__init__.py").read_text(encoding="utf-8")
 
 
 @pytest.fixture
@@ -126,3 +126,79 @@ def test_sensitive_services_are_not_open_to_household_users():
         "camera_speak",
     }
     assert "async_register_admin_service(" in _INIT
+
+
+# ── private snapshots ────────────────────────────────────────────────────────
+def test_snapshots_move_out_of_www(load, monkeypatch, tmp_path):
+    sv = load("snapshot_view")
+    monkeypatch.setattr(sv, "config_path_str",
+                        lambda *parts, hass=None: str(tmp_path.joinpath(*parts)))
+    old = tmp_path / "www" / "jarvis" / "faces"
+    old.mkdir(parents=True)
+    (old / "sam.jpg").write_bytes(b"x")
+    assert sv.migrate() == 1
+    assert not old.exists()
+    assert (tmp_path / "jarvis" / "snapshots" / "faces" / "sam.jpg").exists()
+    assert sv.private_url("/local/jarvis/faces/sam.jpg") == "/api/jarvis/snapshot/faces/sam.jpg"
+    assert sv.private_path(str(old / "sam.jpg")) == str(
+        tmp_path / "jarvis" / "snapshots" / "faces" / "sam.jpg")
+    assert sv.resolve(None, "faces", "sam.jpg")
+    for bad in ("../x.jpg", "..jpg", "a/b.jpg", "x.png", "x.jpg\n", ""):
+        assert sv.resolve(None, "faces", bad) is None
+
+
+def test_snapshot_access(load):
+    sv = load("snapshot_view")
+
+    class User:
+        def __init__(self, admin):
+            self.is_admin = admin
+
+    assert not sv.may_fetch("faces", None)
+    assert not sv.may_fetch("faces", User(False))
+    assert sv.may_fetch("faces", User(True))
+    assert sv.may_fetch("intrusion", User(False))
+    assert not sv.may_fetch("other", User(True))
+
+
+def test_notification_keeps_api_image_relative(load, fake_hass):
+    core = load("cognitive_core")
+    data = core._notification_image_data(fake_hass, "/api/jarvis/snapshot/intrusion/x.jpg")
+    assert data["image"] == "/api/jarvis/snapshot/intrusion/x.jpg"
+
+
+# ── panel, mail, diagnostics, restore ────────────────────────────────────────
+def test_every_panel_command_needs_an_admin():
+    src = (_COMP / "websocket.py").read_text(encoding="utf-8")
+    blocks = re.findall(r"((?:^@[^\n]*\n)*)^@websocket_api\.websocket_command\(", src, re.M)
+    assert blocks and all("require_admin" in b for b in blocks)
+    assert "require_admin=True" in (_COMP / "panel_register.py").read_text(encoding="utf-8")
+
+
+def test_imap_verifies_certificates(load):
+    import ssl
+    mail = load("mail")
+    context = mail._tls_context()
+    assert context.verify_mode == ssl.CERT_REQUIRED and context.check_hostname
+
+
+def test_diagnostics_redacts_connection_strings():
+    src = (_COMP / "diagnostics" / "__init__.py").read_text(encoding="utf-8")
+    assert '"dsn",' in src
+
+
+def test_restore_refuses_foreign_archives(load, tmp_path):
+    import tarfile
+    backup = load("backup")
+    payload = tmp_path / "payload"
+    payload.write_text("x")
+    folder = tmp_path / "jarvis_backups"
+    folder.mkdir()
+    inside = folder / "jarvis-state-1.tar.gz"
+    with tarfile.open(inside, "w:gz") as tar:
+        tar.add(payload, arcname="configuration.yaml")
+    with pytest.raises(ValueError):
+        backup.restore_backup(str(tmp_path), str(inside))
+    with pytest.raises(ValueError):
+        backup.restore_backup(str(tmp_path), str(tmp_path / "elsewhere.tar.gz"))
+    assert not (tmp_path / "configuration.yaml").exists()

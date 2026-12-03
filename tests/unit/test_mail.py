@@ -68,7 +68,7 @@ class _FakeIMAP:
     """Records every command so tests can prove EXAMINE + BODY.PEEK."""
     instances: list = []
 
-    def __init__(self, host, port, timeout=None):
+    def __init__(self, host, port, timeout=None, ssl_context=None):
         self.host, self.port, self.timeout = host, port, timeout
         self.cmds = []
         self.logged_out = False

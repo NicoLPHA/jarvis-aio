@@ -61,11 +61,11 @@ _NAMED_PROTECT_SECS = 90.0
 # When a face is recognized confidently, JARVIS grabs the camera frame AT THAT
 # MOMENT and pins it, so the Faces panel shows the person as they were when seen
 # — not a live view that may now be empty. One stable file per normalized name
-# (latest recognition overwrites), served from /config/www → /local. Best-effort
+# (latest recognition overwrites), kept private and served by snapshot_view.py. Best-effort
 # throughout: a capture failure never affects recognition. Cache:
-#   {norm_name: {"url": "/local/...", "path": str, "ts": epoch, "camera_entity": str}}
+#   {norm_name: {"url": "/api/jarvis/snapshot/...", "path": str, "ts": epoch, "camera_entity": str}}
 _FACE_SNAPSHOTS: dict[str, dict] = {}
-FACE_SNAPSHOT_URL_BASE = "/local/jarvis/faces"
+FACE_SNAPSHOT_URL_BASE = "/api/jarvis/snapshot/faces"
 _FACE_SNAP_THROTTLE = 300.0   # re-pin a given person at most this often (secs)
 _MAX_FACE_SNAPSHOTS = 60      # prune beyond this many files
 
@@ -242,11 +242,12 @@ def _persist_load() -> None:
             }
         for key, snap in (data.get("snapshots") or {}).items():
             try:
-                path = snap.get("path")
+                from .snapshot_view import private_path, private_url
+                path = private_path(str(snap.get("path") or ""))
                 # Only restore a pin whose frame still exists on disk.
                 if path and os.path.exists(path) and key not in _FACE_SNAPSHOTS:
                     _FACE_SNAPSHOTS[key] = {
-                        "url": str(snap.get("url", "")),
+                        "url": private_url(str(snap.get("url", ""))),
                         "path": path,
                         "ts": float(snap.get("ts", 0.0) or 0.0),
                         "camera_entity": str(snap.get("camera_entity", "")),
@@ -622,7 +623,7 @@ async def capture_face_snapshot(hass, camera: str, name: str,
         except Exception:
             pass
         key = _face_norm(name)
-        snap_dir = config_path_str("www", "jarvis", "faces", hass=hass)
+        snap_dir = config_path_str("jarvis", "snapshots", "faces", hass=hass)
         path = os.path.join(snap_dir, f"{key}.jpg")
         await hass.async_add_executor_job(_store_face_snapshot, path, content)
         rec = {
@@ -1327,7 +1328,7 @@ async def capture_unknown_snapshot(hass, camera: str, image_b64: str) -> Optiona
             pass
         from .paths import config_path_str as _cps
         key = f"unknown_{_face_norm(entity_id.split('.', 1)[-1])}" or "unknown"
-        snap_dir = _cps("www", "jarvis", "faces", hass=hass)
+        snap_dir = _cps("jarvis", "snapshots", "faces", hass=hass)
         path = os.path.join(snap_dir, f"{key}.jpg")
         await hass.async_add_executor_job(_store_face_snapshot, path, content)
         url = f"{FACE_SNAPSHOT_URL_BASE}/{key}.jpg"

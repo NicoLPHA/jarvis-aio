@@ -49,11 +49,25 @@ def restore_backup(config_dir: str, archive: str = "") -> str:
         archive = cands[-1]
     elif not os.path.isabs(archive):
         archive = os.path.join(bdir, archive)
+    inside = os.path.realpath(bdir) + os.sep
+    if not os.path.realpath(archive).startswith(inside):
+        raise ValueError(f"a backup can only be restored from {bdir}")
     if not os.path.exists(archive):
         raise FileNotFoundError(archive)
     with tarfile.open(archive, "r:gz") as tar:
+        members = tar.getmembers()
+        for member in members:
+            if not _is_state_member(member):
+                raise ValueError(f"not a JARVIS backup: unexpected entry {member.name!r}")
         try:
-            tar.extractall(config_dir, filter="data")   # py3.12+ safe extraction
+            tar.extractall(config_dir, members=members, filter="data")   # py3.12+
         except TypeError:
-            tar.extractall(config_dir)
+            tar.extractall(config_dir, members=members)
     return archive
+
+
+def _is_state_member(member: tarfile.TarInfo) -> bool:
+    """Plain files and folders below one of the paths a backup contains."""
+    parts = member.name.replace("\\", "/").split("/")
+    return ((member.isfile() or member.isdir())
+            and parts[0] in _STATE_PATHS and ".." not in parts)

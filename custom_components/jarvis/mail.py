@@ -188,6 +188,13 @@ def _shape(msg) -> dict:
     }
 
 
+def _tls_context():
+    """imaplib does not verify certificates unless given a context. A server with
+    a private CA needs that CA in the system trust store."""
+    import ssl
+    return ssl.create_default_context()
+
+
 def _fetch_blocking(host, port, user, password, folder, use_ssl,
                     limit, unread_only) -> dict:
     """Blocking IMAP read. Returns {"messages": [...]} or {"error": ...}.
@@ -201,7 +208,8 @@ def _fetch_blocking(host, port, user, password, folder, use_ssl,
     conn = None
     try:
         if use_ssl:
-            conn = imaplib.IMAP4_SSL(host, int(port), timeout=_TIMEOUT)
+            conn = imaplib.IMAP4_SSL(host, int(port), timeout=_TIMEOUT,
+                                     ssl_context=_tls_context())
         else:
             conn = imaplib.IMAP4(host, int(port), timeout=_TIMEOUT)
         conn.login(user, password)

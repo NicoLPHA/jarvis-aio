@@ -4792,7 +4792,9 @@ def _notification_image_data(hass, snapshot_url):
     # Make the /local path absolute so the companion app can fetch it off-LAN.
     url = snapshot_url
     try:
-        if url.startswith("/"):
+        # /api/ images stay relative: the companion app only sends the user's
+        # token for relative URLs.
+        if url.startswith("/") and not url.startswith("/api/"):
             base = ""
             try:
                 base = str(hass.config.external_url or hass.config.internal_url or "").rstrip("/")

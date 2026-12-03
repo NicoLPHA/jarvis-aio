@@ -11,9 +11,8 @@ Two additions to the existing SafetyManager intrusion flow:
      active investigation, suppresses further escalation for a cooldown, and
      records the false alarm so repeated benign triggers can be learned from.
 
-Snapshots are written under /config/www/jarvis/intrusion (served at
-/local/jarvis/intrusion/...) so HA can render them in notifications and the
-panel. Everything here is defensive and never raises to the caller.
+Snapshots are written under /config/jarvis/snapshots/intrusion and served,
+to signed-in users only, by snapshot_view.py. Everything here is defensive and never raises to the caller.
 """
 from __future__ import annotations
 
@@ -30,9 +29,9 @@ from .paths import config_path, config_path_str, has_hass_config_path
 
 _LOGGER = logging.getLogger(__name__)
 
-# Servable snapshot dir: /config/www/... is exposed at /local/...
-SNAPSHOT_DIR = config_path_str("www", "jarvis", "intrusion")
-SNAPSHOT_URL_BASE = "/local/jarvis/intrusion"
+# Private dir (never under www, which is public); served by snapshot_view.py.
+SNAPSHOT_DIR = config_path_str("jarvis", "snapshots", "intrusion")
+SNAPSHOT_URL_BASE = "/api/jarvis/snapshot/intrusion"
 _MAX_SNAPSHOTS = 40           # keep the last N, prune older
 
 # Call-off state (module-level; the investigation itself lives in SafetyManager)
@@ -327,7 +326,7 @@ async def capture_snapshot(hass, camera_entity: str,
     try:
         global SNAPSHOT_DIR
         if has_hass_config_path(hass):
-            SNAPSHOT_DIR = config_path_str("www", "jarvis", "intrusion", hass=hass)
+            SNAPSHOT_DIR = config_path_str("jarvis", "snapshots", "intrusion", hass=hass)
         from homeassistant.components.camera import async_get_image as _get_image
         image = await _get_image(hass, camera_entity, timeout=10)
         content = getattr(image, "content", None)
@@ -557,10 +556,22 @@ def _load_log() -> list:
                 data = json.load(f)
             if isinstance(data, list):
                 _log = data[-_MAX_LOG:]
+                _privatise(_log)
     except Exception as exc:
         _LOGGER.debug("intrusion log: load failed: %s", exc)
         _log = []
     return _log
+
+
+def _privatise(rows: list) -> None:
+    """Point rows saved before the snapshots left www at their new home."""
+    from .snapshot_view import private_path, private_url
+    for row in rows:
+        if isinstance(row, dict):
+            if row.get("snapshot_url"):
+                row["snapshot_url"] = private_url(str(row["snapshot_url"]))
+            if row.get("snapshot_path"):
+                row["snapshot_path"] = private_path(str(row["snapshot_path"]))
 
 
 def _write_log(data: list) -> None:

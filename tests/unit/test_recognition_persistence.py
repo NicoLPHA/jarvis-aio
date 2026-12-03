@@ -74,10 +74,10 @@ def test_snapshot_index_restored_only_if_frame_exists(recog):
     live.parent.mkdir(parents=True, exist_ok=True)
     live.write_bytes(b"\xff\xd8\xff")      # a frame that still exists on disk
     mod._FACE_SNAPSHOTS["sam"] = {
-        "url": "/local/jarvis/faces/sam.jpg", "path": str(live),
+        "url": "/api/jarvis/snapshot/faces/sam.jpg", "path": str(live),
         "ts": 1.0, "camera_entity": "camera.front_door"}
     mod._FACE_SNAPSHOTS["ghost"] = {
-        "url": "/local/jarvis/faces/ghost.jpg",
+        "url": "/api/jarvis/snapshot/faces/ghost.jpg",
         "path": str(tmp_path / "faces" / "ghost.jpg"),   # no such file
         "ts": 1.0, "camera_entity": "camera.driveway"}
     mod._persist_save(force=True)

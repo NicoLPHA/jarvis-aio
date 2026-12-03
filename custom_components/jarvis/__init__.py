@@ -1240,6 +1240,16 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     # ── v5.4 Command Center panel ──────────────────────────────────────────
     # Register sidebar panel. Idempotent — safe if called after reload.
+    # Camera snapshots: out of the public www folder, behind authentication.
+    try:
+        from . import snapshot_view
+        moved = await hass.async_add_executor_job(snapshot_view.migrate, hass)
+        if moved:
+            _LOGGER.info("JARVIS: moved %d snapshots out of www", moved)
+        snapshot_view.register_view(hass)
+    except Exception as exc:
+        _LOGGER.warning("JARVIS snapshot setup failed: %s", exc)
+
     try:
         await async_register_panel(hass)
     except Exception as exc:

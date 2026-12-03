@@ -89,7 +89,7 @@ async def _register_one(
             sidebar_icon=icon,
             module_url=module_url,
             embed_iframe=False,
-            require_admin=False,
+            require_admin=True,
         )
         _LOGGER.info("JARVIS panel registered: /%s", url_path)
         return True

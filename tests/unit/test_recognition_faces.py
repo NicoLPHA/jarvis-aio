@@ -243,12 +243,12 @@ def test_recent_faces_includes_pinned_snapshot_url(recog, fake_hass):
     mod, fr = recog
     fr.add_resident("Sam")
     mod._FACE_SNAPSHOTS[mod._face_norm("Sam")] = {
-        "url": "/local/jarvis/faces/sam.jpg", "ts": _now().timestamp()}
+        "url": "/api/jarvis/snapshot/faces/sam.jpg", "ts": _now().timestamp()}
     _cache(mod, "camera.front_door", "Sam", 92.0, age_seconds=10)
     _cache(mod, "camera.driveway", "Unknown", 0.0, age_seconds=30)
 
     rows = {r["name"]: r for r in mod.recent_faces(fake_hass)}
-    assert rows["Sam"]["snapshot_url"] == "/local/jarvis/faces/sam.jpg"
+    assert rows["Sam"]["snapshot_url"] == "/api/jarvis/snapshot/faces/sam.jpg"
     # Unknown faces never carry a pinned snapshot.
     assert rows["Unknown"]["snapshot_url"] is None
 
@@ -283,8 +283,8 @@ async def test_capture_face_snapshot_pins_and_caches(load, recog, fake_hass, tmp
 
     rec = await mod.capture_face_snapshot(fake_hass, "front_door", "Sam")
     assert rec is not None
-    assert rec["url"] == "/local/jarvis/faces/sam.jpg"
-    assert mod.face_snapshot_url("sam") == "/local/jarvis/faces/sam.jpg"
+    assert rec["url"] == "/api/jarvis/snapshot/faces/sam.jpg"
+    assert mod.face_snapshot_url("sam") == "/api/jarvis/snapshot/faces/sam.jpg"
     # The file was actually written to the servable dir.
     assert os.path.exists(os.path.join(str(tmp_path), "sam.jpg"))
 
@@ -452,12 +452,12 @@ def test_face_reference_name_is_traversal_safe(recog):
 
 def test_remember_unknown_surfaces_labelable_row(recog, fake_hass):
     mod, _ = recog
-    mod.remember_unknown_face("camera.hall", url="/local/jarvis/faces/unknown_hall.jpg")
+    mod.remember_unknown_face("camera.hall", url="/api/jarvis/snapshot/faces/unknown_hall.jpg")
     rows = mod.recent_faces(fake_hass)
     unk = [r for r in rows if r["is_unknown"]]
     assert len(unk) == 1
     assert unk[0]["camera_entity"] == "camera.hall"
-    assert unk[0]["snapshot_url"] == "/local/jarvis/faces/unknown_hall.jpg"
+    assert unk[0]["snapshot_url"] == "/api/jarvis/snapshot/faces/unknown_hall.jpg"
     assert unk[0]["is_resident"] is False
 
 

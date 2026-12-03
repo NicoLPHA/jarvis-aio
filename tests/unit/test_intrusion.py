@@ -89,7 +89,7 @@ async def test_capture_snapshot_writes_file(intr, tmp_path):
 
     assert info is not None
     assert info["camera"] == "camera.dining_room"
-    assert info["url"].startswith("/local/jarvis/intrusion/")
+    assert info["url"].startswith("/api/jarvis/snapshot/intrusion/")
     import os
     assert os.path.exists(info["path"])
     assert intr.last_snapshot()["camera"] == "camera.dining_room"
