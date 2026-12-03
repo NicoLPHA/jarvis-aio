@@ -264,3 +264,47 @@ def excluded_entity_ids(hass: HomeAssistant) -> set:
     except Exception:
         pass
     return out
+
+
+# ── Camera pixel-motion sensors are not presence ─────────────────────────────
+# Frigate / Protect / Reolink… expose a raw "Motion" binary_sensor per camera
+# (pixel change: rain, wind, headlights, IR switching) plus an "All occupancy"
+# that also counts animals. Neither means a human is in the room. Only the
+# camera's *person* detector is kept as a presence signal.
+CAMERA_PLATFORMS = frozenset({
+    "frigate", "unifiprotect", "reolink", "amcrest", "onvif", "hikvision", "axis",
+    "dahua", "blink", "ring", "nest", "tapo_control", "eufy_security",
+})
+_cam_cache: dict = {"t": 0.0, "devices": frozenset()}
+
+
+def _camera_device_ids(hass: HomeAssistant) -> frozenset:
+    import time as _t
+    now = _t.monotonic()
+    if now - _cam_cache["t"] > 60:
+        reg = er.async_get(hass)
+        _cam_cache["devices"] = frozenset(
+            en.device_id for en in reg.entities.values()
+            if en.domain == "camera" and en.device_id)
+        _cam_cache["t"] = now
+    return _cam_cache["devices"]
+
+
+def is_camera_sensor(hass: HomeAssistant, entity_id: str) -> bool:
+    """True when the entity comes from a camera integration or sits on a camera's device."""
+    en = er.async_get(hass).async_get(entity_id)
+    if en is None:
+        return False
+    return en.platform in CAMERA_PLATFORMS or (
+        en.device_id is not None and en.device_id in _camera_device_ids(hass))
+
+
+def is_camera_pixel_motion(hass: HomeAssistant, entity_id: str,
+                           friendly_name: Optional[str] = None) -> bool:
+    """A camera-derived motion/occupancy sensor that is not a person detector."""
+    if not is_camera_sensor(hass, entity_id):
+        return False
+    tokens = _tokenize(str(entity_id).split(".", 1)[-1])
+    if friendly_name:
+        tokens = tokens + _tokenize(friendly_name)
+    return "person" not in tokens

@@ -252,6 +252,10 @@ def presence_entities_in_area(hass: HomeAssistant, area_id: str) -> list[str]:
         from .entity_filter import is_nonperson_object_sensor as _nonperson
     except Exception:
         _nonperson = lambda _e, _n=None: False
+    try:
+        from .entity_filter import is_camera_pixel_motion as _campix
+    except Exception:
+        _campix = lambda _h, _e, _n=None: False
     out = []
     for e in all_bs:
         if _excl(hass, e):
@@ -264,6 +268,8 @@ def presence_entities_in_area(hass: HomeAssistant, area_id: str) -> list[str]:
             continue
         if _nonperson(e, state.attributes.get("friendly_name")):
             continue  # #254: a car/animal/package detector is not a human being present
+        if _campix(hass, e, state.attributes.get("friendly_name")):
+            continue  # camera pixel motion (rain, wind, IR switch) is not a person
         if entity_area(hass, e) == area_id:
             out.append(e)
     return out
@@ -291,6 +297,10 @@ def all_areas_with_presence(hass: HomeAssistant) -> set[str]:
         from .entity_filter import is_nonperson_object_sensor as _nonperson
     except Exception:
         _nonperson = lambda _e, _n=None: False
+    try:
+        from .entity_filter import is_camera_pixel_motion as _campix
+    except Exception:
+        _campix = lambda _h, _e, _n=None: False
     out = set()
     for s in hass.states.async_all("binary_sensor"):
         if _excl(hass, s.entity_id):
@@ -300,6 +310,8 @@ def all_areas_with_presence(hass: HomeAssistant) -> set[str]:
             continue
         if _nonperson(s.entity_id, s.attributes.get("friendly_name")):
             continue  # #254: a car/animal/package detector is not a human being present
+        if _campix(hass, s.entity_id, s.attributes.get("friendly_name")):
+            continue  # camera pixel motion is not a person
         area = entity_area(hass, s.entity_id)
         if area:
             out.add(area)
@@ -338,11 +350,16 @@ def anyone_home(hass: HomeAssistant) -> bool:
         from .entity_filter import is_nonperson_object_sensor as _nonperson
     except Exception:
         _nonperson = lambda _e, _n=None: False
+    try:
+        from .entity_filter import is_camera_pixel_motion as _campix
+    except Exception:
+        _campix = lambda _h, _e, _n=None: False
     for s in hass.states.async_all("binary_sensor"):
         if (s.attributes.get("device_class") in occ_classes
                 and str(s.state).lower() in on_states
                 # #254: a parked car / passing animal is not a human being home
-                and not _nonperson(s.entity_id, s.attributes.get("friendly_name"))):
+                and not _nonperson(s.entity_id, s.attributes.get("friendly_name"))
+                and not _campix(hass, s.entity_id, s.attributes.get("friendly_name"))):
             return True
     for s in hass.states.async_all("person"):
         if str(s.state).lower() == "home":
