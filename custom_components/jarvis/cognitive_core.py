@@ -3196,6 +3196,7 @@ class _CoreState:
         self.running: bool = False
         self.task: Optional[asyncio.Task] = None
         self.unsub: Optional[object] = None
+        self.unsub_auto: list = []  # automation_triggered / script_started listeners
         self.alarm_unsub: Optional[object] = None  # alarm_control_panel → lockdown sync listener
         self.ignore_mgr: Optional[IgnoreManager] = None
         self.safety_mgr: Optional[SafetyManager] = None
@@ -3291,6 +3292,33 @@ def _pattern_rate_ok(entity_id: str, now: float, device_class: str = "") -> bool
     return True
 
 
+# Context ids of automation / script runs (the logbook's "triggered by
+# automation" attribution). Any service those runs call carries the same
+# context, even when the trigger itself had no parent (time / sun triggers).
+_AUTO_CTX: dict = {}
+_AUTO_CTX_TTL_S = 3 * 3600
+
+
+@callback
+def _on_automation_run(event: Event) -> None:
+    now = time.monotonic()
+    try:
+        _AUTO_CTX[event.context.id] = now
+    except Exception:
+        return
+    if len(_AUTO_CTX) > 2000:
+        for k in [k for k, t in _AUTO_CTX.items() if now - t > _AUTO_CTX_TTL_S]:
+            _AUTO_CTX.pop(k, None)
+
+
+def _caused_by_automation(ctx) -> bool:
+    if ctx is None:
+        return False
+    if ctx.id in _AUTO_CTX or (ctx.parent_id and ctx.parent_id in _AUTO_CTX):
+        return True
+    return bool(ctx.parent_id) and not ctx.user_id
+
+
 def _on_state_changed(event: Event) -> None:
     """Log state changes and check ignore rules."""
     if not _CORE.running:
@@ -3322,6 +3350,23 @@ def _on_state_changed(event: Event) -> None:
     # Skip unavailable/unknown transitions
     if new_val in ("unavailable", "unknown") or old_val == new_val:
         return
+    # A device coming BACK (power restored at the wall switch, Zigbee rejoin,
+    # integration reload) is not a human action: a bulb behind a switched
+    # circuit reports unavailable -> on when the switch is flipped.
+    _dom = entity_id.split(".", 1)[0]
+    if old_val == "unavailable" or (
+            old_val == "unknown" and _dom not in ("event", "scene", "button", "input_button")):
+        return
+    # Changes made by an automation/script carry a parent context and no user:
+    # they are already automated, so learning them as a habit would only
+    # suggest duplicates (and JARVIS would re-learn its own routines).
+    try:
+        if _caused_by_automation(new_state.context) and _dom in ("light", "switch", "fan", "cover", "climate",
+                             "media_player", "lock", "scene", "vacuum",
+                             "water_heater", "humidifier", "valve"):
+            return
+    except Exception:
+        pass
 
     _dc = ""
     try:
@@ -5433,6 +5478,8 @@ async def start(hass: HomeAssistant, config: dict) -> None:
         _LOGGER.debug("cognition load on start failed: %s", exc)
 
     _CORE.unsub = hass.bus.async_listen("state_changed", _on_state_changed)
+    _CORE.unsub_auto = [hass.bus.async_listen(ev, _on_automation_run)
+                        for ev in ("automation_triggered", "script_started")]
     # The cognitive loop runs for the lifetime of the integration. It MUST be a
     # *background* task — a plain async_create_task is tracked as part of config-
     # entry setup, so HA's bootstrap waits on it to finish before completing
@@ -5475,6 +5522,12 @@ async def stop() -> None:
             _CORE.unsub()
         except Exception:
             pass
+    for _u in (_CORE.unsub_auto or []):
+        try:
+            _u()
+        except Exception:
+            pass
+    _CORE.unsub_auto = []
     if _CORE.alarm_unsub:
         try:
             _CORE.alarm_unsub()
