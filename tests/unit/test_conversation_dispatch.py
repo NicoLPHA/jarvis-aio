@@ -139,6 +139,58 @@ def test_gate_and_followups_are_media_aware():
         "media detector must check the movie player + the satellite's area"
 
 
+def test_gate_goes_strict_in_quiet_hours():
+    """At night, ambient/TV speech a satellite transcribes must be dropped, not
+    answered aloud (and cast to a speaker). The gate must tighten to strict when
+    quiet hours are active, not only when media is detected playing nearby."""
+    src = SRC.read_text()
+    assert "_quiet = self._in_quiet_hours()" in src, "gate must check quiet hours"
+    assert "_strict_gate = _media_near or _quiet" in src, \
+        "gate must be strict when media is playing OR during quiet hours"
+    assert "_is_addressed_to_jarvis(user_input.text, strict=_strict_gate)" in src
+
+
+def test_quiet_hours_helper_uses_observer_window():
+    """_in_quiet_hours reads the configured observer quiet window and delegates to
+    the shared crossing-midnight check."""
+    src = SRC.read_text()
+    m = _re.search(r"def _in_quiet_hours\(self\).*?\n(.*?)\n\n    def ", src, _re.S)
+    assert m, "_in_quiet_hours method must exist on the agent"
+    body = m.group(1)
+    assert "observer_quiet_start" in body and "observer_quiet_end" in body
+    assert "sleep_detection._in_quiet_hours" in body
+
+
+def test_media_detector_treats_tv_on_as_playing():
+    """A Samsung/LG-style TV reports 'on' while showing content and only 'playing'
+    while casting — so the owner's designated movie player being ON must tighten
+    the ambient gate too, not just a literal 'playing' state."""
+    src = SRC.read_text()
+    m = _re.search(r"def _media_playing_near\(.*?\n(.*?)\n\n    def ", src, _re.S)
+    body = m.group(1)
+    # the movie-player branch accepts on/playing/buffering
+    assert _re.search(r'"playing",\s*"buffering",\s*"on"', body), \
+        "movie player 'on' must count as media playing"
+
+
+def test_reported_tv_lines_dropped_in_strict():
+    """The exact ambient lines JARVIS answered at night in the field (TV/movie
+    audio a satellite transcribed) must be dropped once the gate is strict — which
+    now happens during quiet hours — while a real command still passes."""
+    g = _load_gate_fn()
+    tv_noise = [
+        "Thank you for watching.", "Thank you.", "Guys, guys, guys.",
+        "That's it!", "1,000", "I don't think so.",
+        "No, no. Detroit. We're talking about Detroit.",
+        "we could make that girl not a younger generation",
+    ]
+    for line in tv_noise:
+        assert g(line, strict=True) is False, line      # strict (quiet hours/TV) → dropped
+    # A genuine late-night command is still heard in strict mode.
+    for cmd in ["turn off the lights", "what time is it", "jarvis goodnight"]:
+        assert g(cmd, strict=True) is True, cmd
+
+
 def _load_conversation_module(monkeypatch):
     """Import the real conversation module under minimal HA stubs so the saved
     file's runtime logic is exercised instead of only checking source text."""
@@ -319,6 +371,8 @@ def _load_conversation_module(monkeypatch):
     tts_mod = types.ModuleType(f"{pkg_name}.tts_helper")
     tts_mod.resolve_tts_entity = lambda hass, configured: "tts.piper"
     tts_mod.async_announce = lambda *a, **k: None
+    tts_mod.reply_tts_for_language = (
+        lambda hass, configured, language, agent_id=None: ("tts.piper", None, None))
     _setter("tts_helper", tts_mod)
 
     paths_mod = types.ModuleType(f"{pkg_name}.paths")
@@ -329,7 +383,7 @@ def _load_conversation_module(monkeypatch):
     spy_mod.recognition_context_string = lambda hass: "Recognition: Sam"
     _setter("recognition", spy_mod)
 
-    async def try_local(hass, text, honorific, force=False, lang=None):
+    async def try_local(hass, text, honorific, force=False, lang=None, device_id=None):
         return types.SimpleNamespace(handled=True, text=f"Handled: {text}")
 
     local_engine = types.ModuleType(f"{pkg_name}.local_engine")
@@ -847,7 +901,7 @@ def test_handle_message_uses_offline_response_when_local_salvage_fails(monkeypat
     connectivity = sys.modules[f"{mod.__package__}.connectivity"]
     calls = []
 
-    async def unhandled_local(hass, text, honorific, force=False, lang=None):
+    async def unhandled_local(hass, text, honorific, force=False, lang=None, device_id=None):
         calls.append(force)
         return types.SimpleNamespace(handled=False, text="")
 
@@ -922,7 +976,7 @@ def test_handle_message_salvages_when_agent_raises(monkeypatch):
     local_engine = sys.modules[f"{mod.__package__}.local_engine"]
     calls = []
 
-    async def local_sequence(hass, text, honorific, force=False, lang=None):
+    async def local_sequence(hass, text, honorific, force=False, lang=None, device_id=None):
         calls.append(force)
         return types.SimpleNamespace(
             handled=force, text="Local salvage succeeded" if force else "")
@@ -1048,7 +1102,7 @@ def test_direct_reasoning_skips_local_triage_and_goes_straight_to_agent(monkeypa
 
     local_engine = sys.modules[f"{mod.__package__}.local_engine"]
     local_calls = []
-    async def spy_local(hass, text, honorific, force=False, lang=None):
+    async def spy_local(hass, text, honorific, force=False, lang=None, device_id=None):
         local_calls.append(force)
         return types.SimpleNamespace(handled=force, text="salvage" if force else "")
     local_engine.try_local = spy_local
@@ -1081,7 +1135,7 @@ def test_local_first_still_default_when_direct_reasoning_off(monkeypatch):
 
     local_engine = sys.modules[f"{mod.__package__}.local_engine"]
     local_calls = []
-    async def spy_local(hass, text, honorific, force=False, lang=None):
+    async def spy_local(hass, text, honorific, force=False, lang=None, device_id=None):
         local_calls.append(force)
         return types.SimpleNamespace(handled=True, text="Handled locally.")
     local_engine.try_local = spy_local
@@ -1209,7 +1263,7 @@ def test_voip_call_turn_bypasses_ambient_gate_and_stays_full_duplex(monkeypatch)
     local_engine = sys.modules[f"{mod.__package__}.local_engine"]
     seen = []
 
-    async def spy_local(hass, text, honorific, force=False, lang=None):
+    async def spy_local(hass, text, honorific, force=False, lang=None, device_id=None):
         seen.append(text)
         return types.SimpleNamespace(handled=True, text=f"Handled: {text}")
 

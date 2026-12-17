@@ -1588,6 +1588,36 @@ const JARVIS3D = (function () {
       body += '<circle class="lamp-hit" data-room="' + esc(lp.room) + '" cx="' + lq[0].toFixed(1) + '" cy="' + lq[1].toFixed(1) + '" r="9" fill="transparent" pointer-events="all" style="cursor:help">'
             + '<title>' + esc((lp.names.length ? lp.names.length + (lp.names.length > 1 ? ' lights on' : ' light on') + ':\n• ' + lp.names.join('\n• ') : 'Lights on') + '\n(click for controls)') + '</title></circle>';
     }
+    // #676: Residence overlay — floor-plan camera coverage cones and device pins
+    // projected onto each item's storey floor plane, so they rotate WITH the model
+    // (fixed leader lines were retired because they can't anchor on a rotatable
+    // model). Coords arrive in feet; z comes from the storey's FLOOR_Z via _planZ.
+    var ov, k2, oz, opoly;
+    if (opts.cameraCones && opts.cameraCones.length) {
+      for (k2 = 0; k2 < opts.cameraCones.length; k2++) {
+        ov = opts.cameraCones[k2];
+        if (!ov.pts || ov.pts.length < 2) continue;
+        oz = _planZ(ov.floor)[0] + 0.4;
+        opoly = ov.pts.map(function (p) { return [p[0], p[1], oz]; });
+        body += '<polygon class="iso-cam-cone" points="' + pp(opoly) + '" fill="rgba(0,242,254,0.10)" stroke="rgba(0,242,254,0.55)" stroke-width="0.7" stroke-linejoin="round" pointer-events="none"/>';
+      }
+    }
+    if (opts.devicePins && opts.devicePins.length) {
+      for (k2 = 0; k2 < opts.devicePins.length; k2++) {
+        ov = opts.devicePins[k2];
+        if (ov.x == null || ov.y == null) continue;
+        oz = _planZ(ov.floor)[0] + 0.6;
+        var osp = project([ov.x, ov.y, oz], theta);
+        var ocol = ov.color || '#7af0ff';
+        var oval = (ov.val == null) ? '' : String(ov.val);
+        body += '<circle class="iso-dev-pin" cx="' + osp[0].toFixed(1) + '" cy="' + osp[1].toFixed(1) + '" r="2.6" fill="' + ocol + '" stroke="#04080c" stroke-width="0.6" style="cursor:help"><title>' + esc(ov.name + (oval && oval !== '—' ? ' — ' + oval : '')) + '</title></circle>';
+        if (oval && oval !== '—') {
+          body += '<text x="' + osp[0].toFixed(1) + '" y="' + (osp[1] - 4.4).toFixed(1) + '" text-anchor="middle" dominant-baseline="middle"'
+                + ' font-family="JetBrains Mono, ui-monospace, monospace" font-size="6" font-weight="600" letter-spacing="0.4"'
+                + ' paint-order="stroke" stroke="#04080c" stroke-width="0.9" stroke-linejoin="round" fill="' + ocol + '" pointer-events="none">' + esc(oval) + '</text>';
+        }
+      }
+    }
     return '<svg xmlns="http://www.w3.org/2000/svg" width="' + W.toFixed(0) + '" height="' + H.toFixed(0) + '" viewBox="' + vb + '">' + body + '</svg>';
   }
 
@@ -1654,6 +1684,8 @@ class JarvisPanel extends HTMLElement {
     this._editorTheta = 22;        // editor 3D-preview azimuth (deg), rotatable + presets
     this._house3dBox = null;       // cached fixed viewBox for the current floor+spec
     this._house3dBoxKey = null;    // cache key (floor + spec signature)
+    this._house3dShowDevices = false; // #676: overlay floor-plan device pins on the 3D model
+    this._house3dShowCameras = false; // #676: overlay camera coverage cones on the 3D model
     this._rot3dX = -18;            // 3D house rotation X (gentle, so the gable reads as a mass)
     this._zoom3d = 1;              // 3D house zoom level
     this._zoomAuto = true;         // auto-fit house to column until user zooms
@@ -1671,6 +1703,7 @@ class JarvisPanel extends HTMLElement {
     this._lastCamKey = "";         // entity|token of the attached stream
     this._camMode = "stream";      // stream → still → jarvis (v7.94.0 fallback chain)
     this._camModeByEntity = {};    // remembered resolved mode, skips re-escalation
+    this._camStreamPick = {};      // entity → chosen stream src (HD/SD selector, 9.221.0)
     this._camWatchdog = null;      // no-frame watchdog: hangs don't fire error events
     this._camWsTimer = null;       // WS-snapshot poll for cams both proxies fail on
     // Real-time entity subscriptions (v7.94.0) — a native state_changed feed
@@ -1847,20 +1880,21 @@ class JarvisPanel extends HTMLElement {
             let laLine;
             if (la.ts) {
               const agoMin = Math.max(0, Math.round((Date.now() / 1000 - la.ts) / 60));
-              const agoStr = agoMin < 60 ? `${agoMin}m ago`
-                : agoMin < 1440 ? `${Math.round(agoMin / 60)}h ago`
-                : `${Math.round(agoMin / 1440)}d ago`;
-              laLine = `Last analysis: <span>${agoStr}</span> · ` +
-                `${la.patterns_found ?? 0} found, ${la.new_suggestions ?? 0} stored`;
+              const agoStr = agoMin < 60 ? this._t("{n}m ago", { n: agoMin })
+                : agoMin < 1440 ? this._t("{n}h ago", { n: Math.round(agoMin / 60) })
+                : this._t("{n}d ago", { n: Math.round(agoMin / 1440) });
+              laLine = `${this._t("Last analysis:")} <span>${agoStr}</span> · ` +
+                this._t("{found} found, {stored} stored",
+                  { found: la.patterns_found ?? 0, stored: la.new_suggestions ?? 0 });
             } else {
-              laLine = `Last analysis: <span>not yet this session</span>`;
+              laLine = `${this._t("Last analysis:")} <span>${this._t("not yet this session")}</span>`;
             }
             cogEl.innerHTML =
-              `Data: <span>${days}d</span> · ` +
-              `States: <span>${changes}</span> · ` +
-              `Cmds: <span>${cmds}</span><br>` +
-              `Suggestions: <span>${pending}</span> · ` +
-              `Ignores: <span>${ignores}</span><br>` +
+              `${this._t("Data:")} <span>${this._t("{n}d", { n: days })}</span> · ` +
+              `${this._t("States:")} <span>${changes}</span> · ` +
+              `${this._t("Cmds:")} <span>${cmds}</span><br>` +
+              `${this._t("Suggestions:")} <span>${pending}</span> · ` +
+              `${this._t("Ignores:")} <span>${ignores}</span><br>` +
               laLine;
           }
         }
@@ -2019,7 +2053,7 @@ class JarvisPanel extends HTMLElement {
         const bgClass = isError ? 'log-entry-error' : '';
         return `<div class="log-entry ${bgClass}" data-cat="${e.cat}">
           <span class="log-ts">${e.ts}</span>
-          <span class="log-cat" style="color:${cat.color}">${cat.icon} ${e.cat}</span>
+          <span class="log-cat" title="${this._esc(e.cat)}" style="color:${cat.color}">${cat.icon} ${e.cat}</span>
           <span class="log-msg">${e.msg}</span>
         </div>`;
       }).join('') : `<div class="log-loading">No entries match${search ? ` "${this._esc(search)}"` : ''}${activeFilter !== 'all' ? ` in ${activeFilter}` : ''}.</div>`;
@@ -2323,7 +2357,7 @@ class JarvisPanel extends HTMLElement {
       { label: "Settings · Governance", tab: "settings", section: "governance", kw: "governance enforce enforcement kernel kill-switch autonomy safety continuity authority intrusion hazard" },
       { label: "Excluded Entities", tab: "settings", section: "learning", kw: "exclude ignore entity hide noise" },
       { label: "Floor Plan Editor", tab: "settings", section: "floorplan", kw: "floorplan map rooms floor plan" },
-      { label: "Cameras", tab: "settings", section: "cameras", kw: "camera" },
+      { label: "Cameras", tab: "settings", section: "cameras", kw: "camera cameras feed" },
       { label: "Notifications", tab: "settings", section: "safety", kw: "notify phone push" },
       { label: "Muted Announcements", tab: "settings", section: "safety", kw: "mute shush silence" },
       { label: "AI Models", tab: "settings", section: "voice", kw: "model provider llm" },
@@ -2351,8 +2385,11 @@ class JarvisPanel extends HTMLElement {
     if (!box) return;
     const query = String(q || "").trim().toLowerCase();
     if (!query) { box.hidden = true; box.innerHTML = ""; return; }
-    const secs = this._searchIndex().filter(s =>
-      s.label.toLowerCase().includes(query) || (s.kw || "").includes(query)).slice(0, 6);
+    // Match the translated label and keywords too, so a German (or any other)
+    // UI finds its sections by the words it shows; English still matches.
+    const hay = (s) => [s.label, this._t(s.label), s.kw || "", s.kw ? this._t(s.kw) : ""]
+      .join(" ").toLowerCase();
+    const secs = this._searchIndex().filter(s => hay(s).includes(query)).slice(0, 6);
     const states = this._hass?.states || {};
     const ents = [];
     for (const eid of Object.keys(states).sort()) {
@@ -2365,7 +2402,7 @@ class JarvisPanel extends HTMLElement {
     let html = "";
     if (secs.length) {
       html += `<div class="gs-group">Sections</div>` + secs.map(s =>
-        `<button class="gs-item" data-kind="section" data-tab="${this._esc(s.tab)}" data-section="${this._esc(s.section || '')}">${this._esc(s.label)}</button>`).join('');
+        `<button class="gs-item" data-kind="section" data-tab="${this._esc(s.tab)}" data-section="${this._esc(s.section || '')}">${this._esc(this._t(s.label))}</button>`).join('');
     }
     if (ents.length) {
       html += `<div class="gs-group">Entities</div>` + ents.map(eid =>
@@ -2676,7 +2713,9 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         const raw = n.nodeValue;
         if (!raw) continue;
         const key = raw.trim();
-        if (key && dict[key]) swaps.push([n, raw.replace(key, dict[key])]);
+        if (!key) continue;
+        const hit = dict[key] || this._matchTemplate(key);
+        if (hit) swaps.push([n, raw.replace(key, hit)]);
       }
       for (const s of swaps) s[0].nodeValue = s[1];
       root.querySelectorAll("[title],[placeholder]").forEach((el) => {
@@ -2686,6 +2725,65 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         });
       });
     } catch (_) {}
+  }
+
+  // Keys with {placeholders} ("{n} Occupied", "Occupied · {t}") also match text
+  // that arrives already filled in — e.g. backend status strings like
+  // "2 READY" — so they translate without touching every render site.
+  // Numeric placeholders (n, count, found, stored) only match digits, so "{n}d"
+  // can't swallow a word like "Bad"; {t} matches any text.
+  _matchTemplate(text) {
+    const dict = this._uiStrings;
+    if (!dict) return null;
+    if (this._tplDict !== dict) {
+      this._tplDict = dict;
+      this._tpls = Object.keys(dict).filter(k => k.includes("{")).map(k => {
+        const names = [];
+        const src = k.split(/(\{\w+\})/).map(part => {
+          const m = /^\{(\w+)\}$/.exec(part);
+          if (!m) return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+          names.push(m[1]);
+          return m[1] === "t" ? "(.+?)" : "(\\d+(?:[.,]\\d+)?)";
+        }).join("");
+        return { re: new RegExp("^" + src + "$"), names, out: dict[k] };
+      });
+    }
+    for (const t of this._tpls) {
+      const m = t.re.exec(text);
+      if (!m) continue;
+      let out = t.out;
+      t.names.forEach((nm, i) => { out = out.split("{" + nm + "}").join(m[i + 1]); });
+      return out;
+    }
+    return null;
+  }
+
+  // Translate a string that has numbers fused into it. _localizeDOM only swaps
+  // whole text nodes, so "Areas · 17 Registered" never matched a key; such
+  // strings are keyed with {placeholders} ("Areas · {n} Registered") and filled
+  // here. Falls back to the English template when there is no entry.
+  _t(s, vars) {
+    let out = (this._uiStrings && this._uiStrings[s]) || s;
+    if (vars) for (const k of Object.keys(vars)) out = out.split("{" + k + "}").join(String(vars[k]));
+    return out;
+  }
+
+  // Sections that load their data after the main render (Faces, mutes, briefings,
+  // document library …) replace their own innerHTML and were never localized:
+  // _localizeDOM only ran once per full render. Watch the shadow root and localize
+  // whatever is added later. Swaps change nodeValue/attributes only (characterData,
+  // not childList), so they don't re-trigger the observer.
+  _watchLocalize() {
+    if (this._i18nObserver || !this.shadowRoot || typeof MutationObserver === "undefined") return;
+    this._i18nObserver = new MutationObserver((mutations) => {
+      if (!this._uiStrings) return;
+      const roots = new Set();   // one pass per changed container, not per node
+      for (const m of mutations) {
+        if (m.addedNodes.length && m.target && m.target.isConnected) roots.add(m.target);
+      }
+      roots.forEach((r) => this._localizeDOM(r));
+    });
+    this._i18nObserver.observe(this.shadowRoot, { childList: true, subtree: true });
   }
 
   // ── Chat tab (issue #322) ─────────────────────────────────────────────────
@@ -2800,6 +2898,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
     try {
       this._stampSettingsSections();
       this._localizeDOM(this.shadowRoot);
+      this._watchLocalize();
       this._wire();
     } catch (err) {
       console.error("JARVIS panel: post-render wiring failed", err);
@@ -2996,6 +3095,14 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
                  data-cfg-key="fast_chat_max_complexity" value="${thr}"
                  title="Turns scoring below this (0–100) use the fast model; at or above it the Main Agent handles them. Direct-reasoning turns always use the Main Agent. Default 70.">
         </span>
+      </div>
+      <!-- #726: make it obvious whether Fast Chat will actually route, and let
+           the model be verified without guessing. Filled by _loadFastChatStatus. -->
+      <div class="fast-chat-status" data-fast-status>Loading Fast Chat status…</div>
+      <div class="model-hint model-thinking-row">
+        <button class="toggle-btn" type="button" data-fast-test
+                title="List the fast provider's models and check the fast model is there. Never downloads anything.">Test fast model</button>
+        <span class="fast-chat-test-result" data-fast-test-result></span>
       </div>`;
   }
 
@@ -3107,7 +3214,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         // before it can be switched ON (e.g. FRIDAY, which can actuate the home).
         // Only enabling (value === true) prompts; turning it back off never does.
         const confirmMsg = e.currentTarget.getAttribute("data-confirm");
-        if (confirmMsg && value === true && !window.confirm(confirmMsg)) return;
+        if (confirmMsg && value === true && !window.confirm(this._t(confirmMsg))) return;
         try {
           await this._hass.callWS({ type: "jarvis/update_config", key, value });
           this._toast(`✓ ${key} → ${value}`, "ok");
@@ -3185,20 +3292,179 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         // Turning OFF a safety kill-switch, or turning ON an opt-in capability,
         // both change autonomous behaviour — confirm before either.
         if (cat === "safety" && next === false &&
-            !window.confirm(`Turn OFF the safety enforcement “${name}”?\n\nThis reverts that guard to observe-only (log-only) until you turn it back on. Only do this for debugging.`)) return;
+            !window.confirm(this._t("Turn OFF the safety enforcement “{t}”?\n\nThis reverts that guard to observe-only (log-only) until you turn it back on. Only do this for debugging.", { t: this._t(name) }))) return;
         if (cat === "capability" && next === true &&
-            !window.confirm(`Enable “${name}”?\n\nThis makes the kernel authoritative for that capability.`)) return;
+            !window.confirm(this._t("Enable “{t}”?\n\nThis makes the kernel authoritative for that capability.", { t: this._t(name) }))) return;
         t.disabled = true;
         try {
           await this._hass.callWS({ type: "jarvis/set_enforcement", key, enabled: next });
           this._toast(`✓ ${name} → ${next ? 'ON' : 'OFF'}`, "ok");
           await this._fetchEnforcement();
+          this._fetchShadowEvidence();   // the mode label tracks the switch
         } catch (err) {
           this._toast(`✗ ${name} — ${err?.message || err}`, "err");
           t.disabled = false;
         }
       });
     });
+  }
+
+  // ── Governance tab: accrued evidence from the observe-only shadows ──────────
+  // Fetches jarvis/get_shadow_evidence and renders the assertion-tier and
+  // presence-follow tallies into #gov-evidence, so the record a flip above would
+  // be earned against sits next to the switches. Read-only; safe to call often.
+  async _fetchShadowEvidence() {
+    const box = this.shadowRoot && this.shadowRoot.getElementById("gov-evidence");
+    if (!box || !this._hass) return;
+    try {
+      const ev = await this._hass.callWS({ type: "jarvis/get_shadow_evidence" });
+      box.innerHTML = this._renderShadowEvidence(ev || {});
+    } catch (err) {
+      box.innerHTML = `<div class="mem-sub">Couldn't load shadow evidence — ${this._esc(err?.message || String(err))}</div>`;
+    }
+  }
+
+  _renderShadowEvidence(ev) {
+    const esc = (x) => this._esc(String(x));
+    const ago = (ts) => {
+      if (!ts) return "";
+      const s = Math.max(0, Math.floor(Date.now() / 1000 - ts));
+      if (s < 60) return s + "s ago";
+      if (s < 3600) return Math.floor(s / 60) + "m ago";
+      if (s < 86400) return Math.floor(s / 3600) + "h ago";
+      return Math.floor(s / 86400) + "d ago";
+    };
+    const top = (obj, fmt, n = 4) => {
+      const ks = Object.keys(obj || {});
+      return ks.length ? ks.slice(0, n).map(k => fmt(k, obj[k])).join(" · ") : "";
+    };
+    let html = `<div class="mem-sub" style="margin:16px 0 4px;font-weight:600;">Shadow evidence — what the observe-only guards have seen</div>`;
+    html += `<div class="mem-sub" style="margin-bottom:6px;">Read-only. This is the record a later flip above would be earned against; it resets when Home Assistant restarts.</div>`;
+
+    // "The house follows you" (presence-follow)
+    const pf = ev.presence_follow || {};
+    const pfState = pf.enforce ? "Enforcing — actuating"
+      : (pf.enabled ? "Shadow — observing only" : "Off");
+    let pfBody = `<div style="font-size:12px;opacity:.85;">${esc(pf.transitions || 0)} resident room-changes · ${esc(pf.media_follows || 0)} media follows · ${esc(pf.light_follows || 0)} light follows <span style="opacity:.6;">(${esc(pf.ticks || 0)} checks)</span></div>`;
+    const byP = top(pf.by_person, (k, v) => `${esc(k)}: ${esc(v.media || 0)}m/${esc(v.light || 0)}l`);
+    if (byP) pfBody += `<div style="font-size:12px;opacity:.8;margin-top:3px;">By person — ${byP}</div>`;
+    const byR = top(pf.by_room, (k, v) => `${esc(k)}: ${esc(v.media || 0)}m/${esc(v.light || 0)}l`);
+    if (byR) pfBody += `<div style="font-size:12px;opacity:.8;margin-top:3px;">By room — ${byR}</div>`;
+    if (pf.last) {
+      const L = pf.last;
+      const det = L.kind === "light" ? `lights ×${esc(L.detail)}` : `media (${esc(L.detail)})`;
+      pfBody += `<div style="font-size:12px;opacity:.7;margin-top:3px;">Last — ${esc(L.person)} → ${esc(L.to)} · ${det} · ${esc(L.mode)} · ${esc(ago(L.ts))}</div>`;
+    }
+    if (!pf.transitions && !pf.media_follows && !pf.light_follows) {
+      pfBody += `<div style="font-size:12px;opacity:.6;margin-top:3px;">No follows recorded yet${pf.enabled === false ? " — shadow is off (needs person whereabouts + presence_follow)" : ""}.</div>`;
+    }
+    html += `<div style="padding:8px 0;border-bottom:1px solid rgba(255,255,255,.07);">
+      <div style="font-weight:600;">The house follows you <span style="opacity:.6;font-size:11px;margin-left:6px;">${esc(pfState)}</span></div>
+      ${pfBody}
+    </div>`;
+
+    // Assertion tier (SECURITY ⇒ authentication)
+    const at = ev.assertion_tier;
+    let atBody;
+    if (at && (at.security_total || at.security_under_authentication)) {
+      atBody = `<div style="font-size:12px;opacity:.85;">${esc(at.security_total || 0)} SECURITY actions by a recognised person · <b>${esc(at.security_under_authentication || 0)}</b> backed below authentication</div>`;
+      const byCap = top(at.by_capability, (k, v) => `${esc(k)}: ${esc(v)}`);
+      if (byCap) atBody += `<div style="font-size:12px;opacity:.8;margin-top:3px;">Would hold — ${byCap}</div>`;
+      const byTier = top(at.by_tier, (k, v) => `${esc(k)}: ${esc(v)}`);
+      if (byTier) atBody += `<div style="font-size:12px;opacity:.8;margin-top:3px;">By assertion tier — ${byTier}</div>`;
+    } else {
+      atBody = `<div style="font-size:12px;opacity:.6;">No SECURITY actions by a recognised person recorded yet.</div>`;
+    }
+    html += `<div style="padding:8px 0;">
+      <div style="font-weight:600;">Assertion tier <span style="opacity:.6;font-size:11px;margin-left:6px;">SECURITY ⇒ authentication (observe-only)</span></div>
+      ${atBody}
+    </div>`;
+
+    return html;
+  }
+
+  // ── Governance tab: step-up authentication (the AUTHENTICATION tier) ─────────
+  // Set a PIN (household or per-person), authenticate a recognised resident, and
+  // see who currently holds a live proof. Shadow-only: it feeds the assertion-tier
+  // readout above and gates nothing yet. PINs are write-only — never read back.
+  async _fetchStepUp() {
+    const box = this.shadowRoot && this.shadowRoot.getElementById("gov-stepup");
+    if (!box || !this._hass) return;
+    try {
+      const st = await this._hass.callWS({ type: "jarvis/step_up_status" });
+      box.innerHTML = this._renderStepUp(st || {});
+      this._wireStepUp(box);
+    } catch (err) {
+      box.innerHTML = `<div class="mem-sub">Couldn't load step-up status — ${this._esc(err?.message || String(err))}</div>`;
+    }
+  }
+
+  _renderStepUp(st) {
+    const esc = (x) => this._esc(String(x));
+    const authed = st.authenticated || {};
+    const who = Object.keys(authed);
+    const authLine = who.length
+      ? `Authenticated now — ${who.map(k => `${esc(k)} (${esc(authed[k])}s)`).join(" · ")}`
+      : "No one is currently authenticated.";
+    const inp = "flex:1;min-width:90px;padding:6px 8px;border-radius:8px;border:1px solid rgba(255,255,255,.15);background:rgba(255,255,255,.04);color:inherit;";
+    return `
+      <div class="mem-sub" style="margin:16px 0 4px;font-weight:600;">Step-up authentication</div>
+      <div class="mem-sub" style="margin-bottom:6px;">A deliberate PIN lifts a recognised resident to the <b>AUTHENTICATION</b> tier (feeds the assertion-tier evidence above). Shadow-only today — it gates nothing yet.</div>
+      <div style="font-size:12px;opacity:.85;margin-bottom:8px;">PIN configured: <b>${st.configured ? "yes" : "no"}</b> · proof lasts ${esc(st.ttl || 0)}s · ${authLine}</div>
+      <div style="display:flex;gap:6px;margin:6px 0;flex-wrap:wrap;align-items:center;">
+        <input id="su-set-person" type="text" autocomplete="off" placeholder="person (blank = household)" style="${inp}">
+        <input id="su-set-pin" type="password" inputmode="numeric" autocomplete="new-password" placeholder="new PIN (blank clears)" style="${inp}">
+        <button id="su-set-btn" class="toggle-btn off" style="flex:0 0 auto;">Set PIN</button>
+      </div>
+      <div style="display:flex;gap:6px;margin:6px 0;flex-wrap:wrap;align-items:center;">
+        <input id="su-auth-person" type="text" autocomplete="off" placeholder="person" style="${inp}">
+        <input id="su-auth-pin" type="password" inputmode="numeric" autocomplete="off" placeholder="PIN" style="${inp}">
+        <button id="su-auth-btn" class="toggle-btn on" style="flex:0 0 auto;">Authenticate</button>
+      </div>`;
+  }
+
+  _stepUpReason(r) {
+    return ({ bad_pin: "Wrong PIN", locked_out: "Locked out — too many tries",
+      no_pin_set: "No PIN configured", no_person: "No person given" }[r]) || "Not authenticated";
+  }
+
+  _wireStepUp(root) {
+    if (!root || !this._hass) return;
+    const setBtn = root.querySelector("#su-set-btn");
+    if (setBtn && !setBtn._wired) {
+      setBtn._wired = true;
+      setBtn.addEventListener("click", async () => {
+        const person = (root.querySelector("#su-set-person")?.value || "").trim();
+        const pin = root.querySelector("#su-set-pin")?.value || "";
+        try {
+          await this._hass.callWS({ type: "jarvis/step_up_set_pin", person, pin });
+          this._toast(pin ? "✓ Step-up PIN set" : "✓ Step-up PIN cleared", "ok");
+          const p = root.querySelector("#su-set-pin"); if (p) p.value = "";
+          this._fetchStepUp();
+        } catch (err) {
+          this._toast(`✗ ${err?.message || err}`, "err");
+        }
+      });
+    }
+    const authBtn = root.querySelector("#su-auth-btn");
+    if (authBtn && !authBtn._wired) {
+      authBtn._wired = true;
+      authBtn.addEventListener("click", async () => {
+        const person = (root.querySelector("#su-auth-person")?.value || "").trim();
+        const pin = root.querySelector("#su-auth-pin")?.value || "";
+        if (!person) { this._toast("Enter who's authenticating", "err"); return; }
+        try {
+          const res = await this._hass.callWS({ type: "jarvis/step_up_authenticate", person, pin });
+          if (res && res.ok) this._toast(`✓ ${person} authenticated`, "ok");
+          else this._toast(`✗ ${this._stepUpReason(res && res.reason)}`, "err");
+          const p = root.querySelector("#su-auth-pin"); if (p) p.value = "";
+          this._fetchStepUp();
+          this._fetchShadowEvidence();   // the assertion-tier readout may now show AUTHENTICATION
+        } catch (err) {
+          this._toast(`✗ ${err?.message || err}`, "err");
+        }
+      });
+    }
   }
 
   _applianceTypes() {
@@ -3270,6 +3536,34 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
     return models[0] || null;
   }
 
+  // #726: render the Fast Chat status line + routing preview from the read-only
+  // jarvis/fast_chat_status command (no I/O, no conversation content).
+  async _loadFastChatStatus() {
+    const el = this.shadowRoot && this.shadowRoot.querySelector("[data-fast-status]");
+    if (!el || !this._hass) return;
+    try {
+      const res = await this._hass.callWS({ type: "jarvis/fast_chat_status" });
+      const s = (res && res.status) || {};
+      const preview = (res && res.preview) || [];
+      const badge = { active: "ACTIVE", configured: "BYPASSED", inactive: "INACTIVE" }[s.state] || "—";
+      const cls = { active: "ok", configured: "warn", inactive: "warn" }[s.state] || "";
+      const rows = preview.map(p => {
+        const label = p.label ? p.label : ("complexity " + p.complexity);
+        const fast = p.lane === "fast";
+        return `<span class="fc-prev-row"><span>${this._esc(label)}</span>` +
+               `<b class="${fast ? "ok" : ""}">${fast ? "Fast model" : "Main Agent"}</b></span>`;
+      }).join("");
+      el.innerHTML =
+        `<div class="fc-state"><span class="fc-badge ${cls}">${badge}</span>` +
+        `<span class="fc-reason">${this._esc(s.reason || "")}</span></div>` +
+        (preview.length
+          ? `<div class="fc-preview"><div class="fc-prev-head">Routing preview (sample scores)</div>${rows}</div>`
+          : "");
+    } catch (e) {
+      el.textContent = "Fast Chat status unavailable.";
+    }
+  }
+
   async _loadModelsFor(provider, selectEl) {
     if (!this._hass || !selectEl) return;
     const cur = selectEl.getAttribute('data-current') || '';
@@ -3283,18 +3577,34 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         // so a stale/deprecated default can't silently break the connection.
         if (cur && !models.includes(cur)) {
           const cfgKey = selectEl.getAttribute('data-cfg-key');
-          const heal = this._pickHealModel(models, cfgKey);
+          // #704: only cloud providers publish an authoritative, complete catalog,
+          // so "saved model not in the live list" reliably means it was retired —
+          // heal it. Custom / Ollama / other OpenAI-compatible local endpoints do
+          // NOT: a llama.cpp server reports only its one loaded model, and a routing
+          // proxy in front of several reports only one backend's list, so a model
+          // the user deliberately set can be absent yet perfectly valid. Healing it
+          // there silently overwrote the saved model on every settings-tab load.
+          const authoritativeCatalog =
+            ["groq", "openai", "gemini", "anthropic"].includes(provider);
+          const heal = authoritativeCatalog ? this._pickHealModel(models, cfgKey) : null;
           if (heal && cfgKey) {
             this._saveConfig(cfgKey, heal);
             selectEl.setAttribute('data-current', heal);
             this._toast(`Model set to ${heal} \u2014 the previous one is no longer offered by ${provider}`, 'ok');
             opts += models.map(m =>
               `<option value="${this._esc(m)}"${m === heal ? ' selected' : ''}>${this._esc(m)}</option>`).join('');
-          } else {
+          } else if (authoritativeCatalog) {
             // no suitable replacement (e.g. no multimodal model available) — keep
             // the current value but flag it so the user picks one.
             opts += `<option value="${this._esc(cur)}" selected>${this._esc(cur)} \u2014 unavailable, pick one</option>`;
             opts += models.map(m =>
+              `<option value="${this._esc(m)}">${this._esc(m)}</option>`).join('');
+          } else {
+            // #704: custom / local endpoint — preserve the configured model exactly
+            // (never overwrite it) and still list the endpoint's reported models so
+            // switching stays one click.
+            opts += `<option value="${this._esc(cur)}" selected>${this._esc(cur)}</option>`;
+            opts += models.filter(m => m !== cur).map(m =>
               `<option value="${this._esc(m)}">${this._esc(m)}</option>`).join('');
           }
         } else {
@@ -3548,7 +3858,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
       return `<div class="sug" data-sug-id="${s.id}">
         <div class="sug-head">
           <span class="sug-type sug-type-${this._esc(s.pattern_type || 'x')}">${label}</span>
-          <span class="sug-pct-txt ${conf}">${pct}% confident</span>
+          <span class="sug-pct-txt ${conf}">${pct}% <span>confident</span></span>
         </div>
         ${s.why_headline ? `<div class="sug-why">${this._esc(s.why_headline)}</div>` : ''}
         <div class="sug-desc">${this._esc(s.description)}</div>
@@ -3557,7 +3867,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         ${entities}
         <div class="sug-conf-row">
           <span class="sug-conf ${conf}"><i style="width:${pct}%"></i></span>
-          <span class="sug-seen">seen ${s.count || '?'}× in 30 days</span>
+          <span class="sug-seen"><span>seen</span> ${s.count || '?'}× <span>in 30 days</span></span>
         </div>
         <div class="sug-actions">
           <button class="sug-btn sug-approve">✓ Create automation</button>
@@ -3571,7 +3881,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
       <div class="meta sug-wrap" style="margin-top:8px;border-top:1px solid var(--line);padding-top:10px;">
         <div class="sug-header">
           <span class="sug-header-title">WHAT JARVIS HAS LEARNED</span>
-          <span class="sug-header-sub">${sugs.length} suggestion${sugs.length === 1 ? '' : 's'} to review</span>
+          <span class="sug-header-sub">${sugs.length} <span>${sugs.length === 1 ? 'suggestion to review' : 'suggestions to review'}</span></span>
         </div>
         <div class="sug-list">${rows}</div>
       </div>`;
@@ -4651,7 +4961,10 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
     // #324: center / multiple chimneys (common on European houses) + where the
     // basement is entered. Defaults preserve the prior single-edge chimney and
     // the auto exterior bulkhead, so existing homes render byte-for-byte as before.
-    spec.chimneyCount = Math.max(1, Math.min(4, num(c.chimney_count) || 1));
+    // #631: "no chimney" means zero chimneys — the 3D draw already skips a
+    // 'none' side, and this keeps the config from being self-contradictory
+    // ("None" alongside a count of 1). A real side keeps the 1–4 clamp.
+    spec.chimneyCount = (spec.chimney === 'none') ? 0 : Math.max(1, Math.min(4, num(c.chimney_count) || 1));
     spec.basementEntrance = c.basement_entrance || 'bulkhead';
     // European house (#attic-floor): full storeys over a cellar reached by inside
     // stairs, a habitable attic under a steep roof, and the chimney rising through
@@ -4687,7 +5000,9 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
     }
     mount.innerHTML = JARVIS3D.renderSVG({
       theta: this._house3dTheta, pitch: this._house3dPitch == null ? 30 : this._house3dPitch, floor, lit: this._house3dLit(), doors: this._house3dDoors(), box: this._house3dBox, spec, plan, elements, garage,
-      openings: this._house3dOpenings(), hideRoof: !!this._hideRoof, lights: this._house3dLights()
+      openings: this._house3dOpenings(), hideRoof: !!this._hideRoof, lights: this._house3dLights(),
+      devicePins: this._house3dShowDevices ? this._house3dDevicePins(floor) : null,
+      cameraCones: this._house3dShowCameras ? this._house3dCameraCones(floor) : null
     });
     this._applyZoom(mount, (this._zoom || {}).residence || 1);
     this._drawViewCube('residence');
@@ -4696,6 +5011,80 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
     const tot = (d.areasGrid || []).length || 14;
     const occEl = this.shadowRoot.getElementById('res-occ');
     if (occEl) occEl.textContent = occ + ' / ' + tot;
+  }
+
+  // #676: device pins for the 3D overlay — floor_plan_entities converted to feet
+  // (editor units × 0.2, the same transform _planToFeet uses for rooms) with live
+  // colour + short value from _entMarkerStyle. `floor` is the model floor key
+  // ('all' or a storey); filter to the selected storey (basement key 'bsmt'→'b').
+  _house3dDevicePins(floor) {
+    const FT = 0.2, ents = this._getFloorEntities(), out = [];
+    Object.keys(ents || {}).forEach(fk => {
+      const mk = fk === 'bsmt' ? 'b' : fk;
+      if (floor && floor !== 'all' && mk !== floor) return;
+      (ents[fk] || []).forEach(e => {
+        if (!e || e.x == null || e.y == null || !e.e) return;
+        const st = this._entMarkerStyle(e.e);
+        out.push({ x: e.x * FT, y: e.y * FT, floor: fk, color: st.color, name: st.name, val: st.val });
+      });
+    });
+    return out.length ? out : null;
+  }
+
+  // #676: camera coverage cones for the 3D overlay — each floor_plan_cameras entry
+  // ray-cast against the SAVED floor geometry (so the cone is clipped by walls the
+  // same way the 2D editor clips it), then converted to feet and placed on the
+  // storey floor plane by renderSVG.
+  _house3dCameraCones(floor) {
+    const FT = 0.2, cams = this._getFloorCameras(), out = [];
+    Object.keys(cams || {}).forEach(fk => {
+      const mk = fk === 'bsmt' ? 'b' : fk;
+      if (floor && floor !== 'all' && mk !== floor) return;
+      const geo = this._planGeometrySaved(fk);
+      (cams[fk] || []).forEach(cam => {
+        if (!cam || cam.x == null || cam.y == null) return;
+        const pts = this._conePointsEditor(cam, geo).map(p => [p[0] * FT, p[1] * FT]);
+        if (pts.length >= 2) out.push({ pts, floor: fk });
+      });
+    });
+    return out.length ? out : null;
+  }
+
+  // Cone as an explicit point fan (apex + arc), clipped by walls via _rayCast —
+  // the point form of _clippedCone, so the 3D overlay can project each vertex.
+  _conePointsEditor(cam, geo) {
+    const cx = cam.x, cy = cam.y, ang = cam.angle != null ? cam.angle : 270,
+          fov = cam.fov != null ? cam.fov : 90, rng = Math.max(cam.range != null ? cam.range : 55, 5);
+    const N = Math.max(24, Math.round(fov / 3)), a0 = (ang - fov / 2) * Math.PI / 180, step = (fov * Math.PI / 180) / N;
+    const hasWalls = geo && geo.walls && geo.walls.length;
+    const pts = [[cx, cy]];
+    for (let i = 0; i <= N; i++) {
+      const a = a0 + i * step, dist = hasWalls ? this._rayCast(cx, cy, a, rng, geo) : rng;
+      pts.push([cx + dist * Math.cos(a), cy + dist * Math.sin(a)]);
+    }
+    return pts;
+  }
+
+  // Line-of-sight geometry (walls + opening gaps) from the SAVED plan, mirroring
+  // _planGeometry but without touching the editor working copy — so the dashboard
+  // overlay clips against what's actually saved, matching the rendered model.
+  _planGeometrySaved(floor) {
+    const plan = (this._getFloorPlan() || {})[floor];
+    const rooms = (plan && plan.rooms) || [];
+    const walls = [], gaps = [];
+    rooms.forEach(r => {
+      if (r.type === 'stairs' || r.type === 'door' || r.type === 'outdoor') return;
+      const rp = this._zonePoints(r);
+      for (let i = 0; i < rp.length; i++) { const a = rp[i], b = rp[(i + 1) % rp.length]; walls.push({ x0: a[0], y0: a[1], x1: b[0], y1: b[1] }); }
+    });
+    ((this._getFloorElements() || {})[floor] || []).forEach(e => {
+      if (e.type !== 'door' && e.type !== 'window') return;
+      const a = this._openingAnchorRooms(rooms, e);
+      if (!a) return;
+      const ow = e.w || 20;
+      gaps.push({ x0: a.x - a.ux * ow / 2, y0: a.y - a.uy * ow / 2, x1: a.x + a.ux * ow / 2, y1: a.y + a.uy * ow / 2 });
+    });
+    return { walls, gaps };
   }
 
   _buildResidenceAnnotations() {
@@ -4787,6 +5176,21 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
   }
 
   _wireResidenceControls() {
+    // #676: Devices / Cameras overlay toggles — flip the flag and re-render the
+    // 3D model so the projected pins/cones appear (and rotate with it).
+    this.shadowRoot.querySelectorAll('.res-overlay-tog').forEach(btn => {
+      if (btn._wired) return;
+      btn._wired = true;
+      btn.addEventListener('click', () => {
+        const which = btn.getAttribute('data-overlay');
+        if (which === 'devices') this._house3dShowDevices = !this._house3dShowDevices;
+        else if (which === 'cameras') this._house3dShowCameras = !this._house3dShowCameras;
+        else return;
+        const on = which === 'devices' ? this._house3dShowDevices : this._house3dShowCameras;
+        btn.classList.toggle('active', on);
+        this._renderHouse3d();
+      });
+    });
     const sel = this.shadowRoot.getElementById('res-style-sel');
     if (sel && !sel._wired) {
       sel._wired = true;
@@ -5290,6 +5694,197 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
     }).join('');
     return '<option value="">\u2014 none \u2014</option>' + opts;
   }
+
+  // \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+  // Config pickers (9.244.0): dropdowns / type-to-search in place of the
+  // free-text entity-id, enum and JSON Settings fields. Storage is UNCHANGED \u2014
+  //   \u2022 single <select>/<input list> fields ride the generic cfg-field handler
+  //     (they save a string, exactly like the old text inputs);
+  //   \u2022 multi-selects (_renderEntityMulti / _renderEnumMulti) save a list, the
+  //     same shape data-cfg-parse="csv" already produced;
+  //   \u2022 map editors (_renderKvMap / _renderStreamsMap) save an object, the same
+  //     shape data-cfg-parse="json" already produced.
+  // So existing configs load into the pickers and keep round-tripping both ways.
+  // Wiring lives in _wirePickers(), called from _wire().
+  // \u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500\u2500
+
+  _ttsEntityOptions(selected, { auto = false, placeholder = '\u2014 none \u2014' } = {}) {
+    const states = this._hass?.states || {};
+    const sel = String(selected || '');
+    const eids = Object.keys(states).filter(e => e.startsWith('tts.')).sort();
+    if (sel && sel !== 'auto' && !eids.includes(sel)) eids.unshift(sel);
+    const head = auto
+      ? '<option value="auto"' + ((!sel || sel === 'auto') ? ' selected' : '') + '>Auto (pick per install)</option>'
+      : '<option value=""' + (!sel ? ' selected' : '') + '>' + this._esc(placeholder) + '</option>';
+    const opts = eids.map(e => '<option value="' + this._esc(e) + '"' + (e === sel ? ' selected' : '') + '>' + this._esc(this._entName(e)) + '</option>').join('');
+    return head + opts;
+  }
+
+  _sttEntityOptions(selected, placeholder = '\u2014 auto (voice delegate / any stt.*) \u2014') {
+    const states = this._hass?.states || {};
+    const sel = String(selected || '');
+    const eids = Object.keys(states).filter(e => e.startsWith('stt.')).sort();
+    if (sel && !eids.includes(sel)) eids.unshift(sel);
+    const opts = eids.map(e => '<option value="' + this._esc(e) + '"' + (e === sel ? ' selected' : '') + '>' + this._esc(this._entName(e)) + '</option>').join('');
+    return '<option value=""' + (!sel ? ' selected' : '') + '>' + this._esc(placeholder) + '</option>' + opts;
+  }
+
+  // Generic "every entity of a domain" <option> list (domain e.g. "person",
+  // "sensor", "media_player"), with a leading placeholder and the current value
+  // kept visible even if its entity is missing from hass.states.
+  _domainEntityOptions(domain, selected, placeholder) {
+    const states = this._hass?.states || {};
+    const pre = String(domain).endsWith('.') ? String(domain) : String(domain) + '.';
+    const sel = String(selected || '');
+    const eids = Object.keys(states).filter(e => e.startsWith(pre)).sort();
+    if (sel && !eids.includes(sel)) eids.unshift(sel);
+    const ph = placeholder != null ? placeholder : ('\u2014 ' + String(domain) + ' \u2014');
+    const opts = eids.map(e => '<option value="' + this._esc(e) + '"' + (e === sel ? ' selected' : '') + '>' + this._esc(this._entName(e)) + '</option>').join('');
+    return '<option value=""' + (!sel ? ' selected' : '') + '>' + this._esc(ph) + '</option>' + opts;
+  }
+
+  // A type-to-search datalist for an honorific free-text field: common forms of
+  // address as suggestions, but any custom value (incl. a name) is still allowed.
+  _honorificDatalist(id) {
+    const common = ['sir', 'ma\u2019am', 'madam', 'boss', 'chief', 'captain', 'commander', 'doctor', 'professor'];
+    return '<datalist id="' + id + '">' + common.map(h => '<option value="' + this._esc(h) + '"></option>').join('') + '</datalist>';
+  }
+
+  // Service (domain.service) type-to-search datalist, for action-map value fields.
+  _serviceDatalist(id) {
+    const svcs = (this._hass && this._hass.services) || {};
+    const out = [];
+    Object.keys(svcs).sort().forEach(dom => {
+      Object.keys(svcs[dom] || {}).sort().forEach(s => out.push(dom + '.' + s));
+    });
+    return '<datalist id="' + id + '">' + out.map(s => '<option value="' + this._esc(s) + '"></option>').join('') + '</datalist>';
+  }
+
+  // Coerce a stored list value (list, JSON string, or CSV string) to an array.
+  _asList(v) {
+    if (Array.isArray(v)) return v.slice();
+    if (v == null || v === '') return [];
+    if (typeof v === 'string') {
+      const s = v.trim();
+      if (s.startsWith('[')) { try { const j = JSON.parse(s); if (Array.isArray(j)) return j; } catch (_) { /* fall through */ } }
+      return s.split(',').map(x => x.trim()).filter(Boolean);
+    }
+    return [];
+  }
+
+  // Coerce a stored map value (object, or JSON string) to a plain object.
+  _asMap(v) {
+    if (v && typeof v === 'object' && !Array.isArray(v)) return v;
+    if (typeof v === 'string' && v.trim()) {
+      try { const j = JSON.parse(v); if (j && typeof j === 'object' && !Array.isArray(j)) return j; } catch (_) { /* ignore */ }
+    }
+    return {};
+  }
+
+  // \u2500\u2500 Entity multi-select: type-to-search add + removable chips (saves a list) \u2500\u2500
+  _renderEntityMulti(key, value, { domain = '', placeholder = 'type to find an entity\u2026' } = {}) {
+    const arr = this._asList(value);
+    const dlId = 'jx-dl-' + key;
+    const states = this._hass?.states || {};
+    const pre = domain ? (String(domain).endsWith('.') ? String(domain) : String(domain) + '.') : '';
+    const cands = Object.keys(states).filter(e => !pre || e.startsWith(pre)).sort();
+    const dl = '<datalist id="' + dlId + '">' + cands.map(e => '<option value="' + this._esc(e) + '">' + this._esc(this._entName(e)) + '</option>').join('') + '</datalist>';
+    const chips = arr.length
+      ? arr.map(e => '<span class="pl-chip">' + this._esc(this._entName(e)) + '<button class="jx-emdel" data-val="' + this._esc(e) + '" title="Remove">\u00d7</button></span>').join('')
+      : '<span class="pl-empty">None.</span>';
+    return '<div class="jx-emulti cfg-text" data-mkey="' + this._esc(key) + '"' + (domain ? ' data-mdomain="' + this._esc(domain) + '"' : '') + '>'
+      + '<div class="pl-add"><input class="op-field pl-input jx-emadd-input" list="' + dlId + '" placeholder="' + this._esc(placeholder) + '" autocomplete="off">' + dl + '<button class="ctrl jx-emadd-btn" type="button">+ Add</button></div>'
+      + '<div class="pl-chips jx-emchips">' + chips + '</div>'
+      + '</div>';
+  }
+
+  // \u2500\u2500 Fixed-enum / area multi-select: toggle chips (saves a list) \u2500\u2500
+  // Any stored value that isn't one of the given options is appended as its own
+  // chip so an existing config is never silently hidden (and so toggling other
+  // options can't drop it).
+  _renderEnumMulti(key, options, value) {
+    const selArr = this._asList(value).map(String);
+    const sel = new Set(selArr);
+    const known = new Set(options.map(([v]) => String(v)));
+    const full = options.concat(selArr.filter(v => !known.has(v)).map(v => [v, v]));
+    const chips = full.map(([v, label]) =>
+      '<button type="button" class="area-chip jx-enum-opt' + (sel.has(String(v)) ? ' on' : '') + '" data-val="' + this._esc(v) + '">' + this._esc(label) + '</button>'
+    ).join('');
+    return '<div class="jx-enum cfg-text" data-mkey="' + this._esc(key) + '"><div class="area-chips">' + chips + '</div></div>';
+  }
+
+  // \u2500\u2500 Key \u2192 value map editor: rows of pickers (saves an object) \u2500\u2500
+  _mapKeyControl(keyType, selected) {
+    const sel = String(selected || '');
+    if (keyType === 'satellite') {
+      const sats = (this._data()?.config?.satellites) || [];
+      const opts = sats.map(s => {
+        const id = (s && (s.entity_id || s.id)) || s;
+        const name = (s && (s.name || s.area)) || id;
+        return '<option value="' + this._esc(id) + '"' + (String(id) === sel ? ' selected' : '') + '>' + this._esc(name) + '</option>';
+      }).join('');
+      return '<select class="jx-mk">' + '<option value="">\u2014 satellite \u2014</option>' + opts + '</select>';
+    }
+    if (keyType === 'camera') return '<select class="jx-mk">' + this._cameraEntityOptions(sel) + '</select>';
+    if (String(keyType).startsWith('entity:')) {
+      const dom = String(keyType).slice('entity:'.length);
+      return '<select class="jx-mk">' + this._domainEntityOptions(dom, sel) + '</select>';
+    }
+    return '<input class="jx-mk op-field" type="text" value="' + this._esc(sel) + '" placeholder="name\u2026">';
+  }
+
+  _mapValControl(valType, selected) {
+    const sel = String(selected == null ? '' : selected);
+    if (valType === 'media_player') return '<select class="jx-mv">' + this._mediaPlayerOptions(sel) + '</select>';
+    if (valType === 'camera') return '<select class="jx-mv">' + this._cameraEntityOptions(sel) + '</select>';
+    if (String(valType).startsWith('entity:')) {
+      const dom = String(valType).slice('entity:'.length);
+      return '<select class="jx-mv">' + this._domainEntityOptions(dom, sel) + '</select>';
+    }
+    if (valType === 'service') return '<input class="jx-mv op-field" type="text" list="jx-dl-services" value="' + this._esc(sel) + '" placeholder="domain.service\u2026" autocomplete="off">';
+    if (valType === 'honorific') return '<input class="jx-mv op-field" type="text" list="jx-dl-honorific" value="' + this._esc(sel) + '" placeholder="sir / ma\u2019am / a name\u2026" autocomplete="off">';
+    return '<input class="jx-mv op-field" type="text" value="' + this._esc(sel) + '" placeholder="value\u2026">';
+  }
+
+  _renderKvMap(key, value, { keyType = 'text', valType = 'text', addLabel = '+ Add', empty = 'None configured.' } = {}) {
+    const obj = this._asMap(value);
+    const keys = Object.keys(obj);
+    let rows = keys.map(k =>
+      '<div class="jx-map-row">' + this._mapKeyControl(keyType, k) + '<span class="jx-arrow">\u2192</span>' + this._mapValControl(valType, obj[k]) + '<button class="ctrl jx-mdel" type="button" title="Remove">\u00d7</button></div>'
+    ).join('');
+    if (!keys.length) rows = '<div class="jx-map-empty pl-empty">' + this._esc(empty) + '</div>';
+    let extraDl = '';
+    if (valType === 'service') extraDl += this._serviceDatalist('jx-dl-services');
+    if (valType === 'honorific') extraDl += this._honorificDatalist('jx-dl-honorific');
+    return '<div class="jx-map cfg-text" data-mkey="' + this._esc(key) + '" data-ktype="' + this._esc(keyType) + '" data-vtype="' + this._esc(valType) + '">'
+      + '<div class="jx-map-rows">' + rows + '</div>'
+      + extraDl
+      + '<button class="ctrl jx-madd" type="button">' + this._esc(addLabel) + '</button>'
+      + '</div>';
+  }
+
+  // \u2500\u2500 HD/SD stream sources: camera \u2192 ordered [{label, src}] (saves an object) \u2500\u2500
+  _streamSubRow(s) {
+    const label = (s && s.label) || '';
+    const src = (s && s.src) || '';
+    return '<div class="jx-stream-sub"><input class="jx-stream-label op-field" type="text" value="' + this._esc(label) + '" placeholder="label (HD)"><span class="jx-arrow">\u2192</span><select class="jx-stream-src">' + this._cameraEntityOptions(src) + '</select><button class="ctrl jx-stream-del" type="button" title="Remove stream">\u00d7</button></div>';
+  }
+  _streamCamRow(cam, streams) {
+    const subs = (Array.isArray(streams) ? streams : []).map(s => this._streamSubRow(s)).join('');
+    return '<div class="jx-stream-cam">'
+      + '<div class="jx-stream-head"><select class="jx-stream-key">' + this._cameraEntityOptions(cam) + '</select><button class="ctrl jx-cam-del" type="button" title="Remove camera">\u00d7</button></div>'
+      + '<div class="jx-stream-subs">' + subs + '</div>'
+      + '<button class="ctrl jx-stream-add" type="button">+ Stream</button>'
+      + '</div>';
+  }
+  _renderStreamsMap(key, value) {
+    const obj = this._asMap(value);
+    const cams = Object.keys(obj);
+    let body = cams.map(c => this._streamCamRow(c, obj[c])).join('');
+    if (!cams.length) body = '<div class="pl-empty">None configured \u2014 the live tile shows a single feed.</div>';
+    return '<div class="jx-streams cfg-text" data-mkey="' + this._esc(key) + '"><div class="jx-streams-rows">' + body + '</div><button class="ctrl jx-cam-add" type="button">+ Camera</button></div>';
+  }
+
   _announceSpeakerOptions(selected) {
     // Options for the Chat-tab "Say Something" speaker picker (#552/panel):
     // every media_player, configured announcement speakers (★) first, then
@@ -5799,6 +6394,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
         <span class="side" id="cam-state">◉ LIVE</span>
       </div>
       <div class="cam-sel" id="cam-sel"></div>
+      <div class="cam-quality" id="cam-quality"></div>
       <div class="cam-feed" id="cam-feed">
         <div class="cam-none">NO CAMERA SELECTED</div>
         <div class="cam-tag" id="cam-tag"></div>
@@ -5824,8 +6420,8 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
   <!-- AREAS -->
   <div class="panel">
     <div class="head">
-      <span>Areas · ${d.areas} Registered</span>
-      <span class="side">◉ ${d.areasGrid.filter(a => a.active).length} Occupied</span>
+      <span>${this._t("Areas · {n} Registered", { n: d.areas })}</span>
+      <span class="side">◉ ${this._t("{n} Occupied", { n: d.areasGrid.filter(a => a.active).length })}</span>
     </div>
     <div class="areas">
       ${d.areasGrid.map(areaTile).join("")}
@@ -5876,6 +6472,10 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
           ${String(d.config?.home_stories ?? '1.5') !== '1' ? `<button class="floor-tab ${this._currentFloor === '2f' ? 'active' : ''}" data-floor="2f">2nd Floor</button>` : ''}
           ${(d.config?.has_basement !== false) ? `<button class="floor-tab ${this._currentFloor === 'bsmt' ? 'active' : ''}" data-floor="bsmt">Basement</button>` : ''}
           ${(((this._getFloorPlan() || {}).attic || {}).rooms || []).length ? `<button class="floor-tab ${this._currentFloor === 'attic' ? 'active' : ''}" data-floor="attic">Attic</button>` : ''}
+        </div>
+        <div class="res-overlays" title="Overlay live floor-plan layers on the 3D model">
+          <button class="res-overlay-tog ${this._house3dShowDevices ? 'active' : ''}" data-overlay="devices" title="Show device pins (live state) on the model">◉ Devices</button>
+          <button class="res-overlay-tog ${this._house3dShowCameras ? 'active' : ''}" data-overlay="cameras" title="Show camera coverage cones on the model">▲ Cameras</button>
         </div>
       </div>
 
@@ -6018,7 +6618,7 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
           </div>
           <div class="cfg-row">
             <label>Chimneys</label>
-            <select class="cfg-field" data-cfg-key="chimney_count">${this._opts(['1','2','3','4'], String(d.config?.chimney_count ?? '1'))}</select>
+            <select class="cfg-field" data-cfg-key="chimney_count"${(d.config?.chimney_side || 'right') === 'none' ? ' disabled' : ''}>${(d.config?.chimney_side || 'right') === 'none' ? this._opts(['0'], '0') : this._opts(['1','2','3','4'], String(d.config?.chimney_count ?? '1'))}</select>
           </div>
           <div class="cfg-row">
             <label>Basement</label>
@@ -6340,6 +6940,10 @@ dotLabel.textContent = lightBtn.classList.contains("adl")
           <div class="cfg-row">
             <label>Follow-up mic reopen (speaker-aware)</label>
             <button class="toggle-btn ${(d.config?.continued_conversation_speaker_reopen !== false) ? 'on' : 'off'}" data-cfg-key="continued_conversation_speaker_reopen" data-cfg-val="${(d.config?.continued_conversation_speaker_reopen !== false) ? 'false' : 'true'}">${(d.config?.continued_conversation_speaker_reopen !== false) ? 'ON' : 'OFF'}</button>
+          </div>
+          <div class="cfg-row">
+            <label>Room-follow responsiveness (sec)<span class="cfg-hint">how often JARVIS re-checks who's where to light the room you enter and darken the one you leave. Lower = snappier, more CPU. 2&ndash;300, default 3; applies live.</span></label>
+            <input class="cfg-field cfg-num" type="number" min="2" max="300" step="1" data-cfg-key="presence_follow_interval" value="${d.config?.presence_follow_interval ?? ''}" placeholder="3">
           </div>
           <div class="cfg-row">
             <label>Use Home Assistant's TTS voice<span class="cfg-hint">briefings &amp; announcements use the voice selected in your HA Assist pipeline instead of JARVIS's built-in Piper voice &mdash; change voices in HA &rarr; Settings &rarr; Voice assistants, no config editing needed</span></label>
@@ -6728,15 +7332,30 @@ ${this._renderExcludedEntities(d)}
         </div>
         <div class="mem-sub">JARVIS speaks a summary at the times you set — weather and the day's forecast, your calendar, what happened overnight, power draw, and any active hazards nearby.</div>
         <div class="haz-row">
-          <span class="haz-label">Morning</span>
+          <span class="haz-label">${d.config?.briefing_weekend_separate ? 'Morning · Mon–Fri' : 'Morning'}</span>
           <input class="cfg-field cfg-text haz-in" type="text" data-cfg-key="briefing_morning_time" value="${this._esc(d.config?.briefing_morning_time || '07:30')}" placeholder="07:30">
           <button class="toggle-btn ${d.config?.briefing_morning_enabled ? 'on' : 'off'}" data-cfg-key="briefing_morning_enabled" data-cfg-val="${d.config?.briefing_morning_enabled ? 'false' : 'true'}">${d.config?.briefing_morning_enabled ? 'ON' : 'OFF'}</button>
         </div>
         <div class="haz-row">
-          <span class="haz-label">Evening</span>
+          <span class="haz-label">${d.config?.briefing_weekend_separate ? 'Evening · Mon–Fri' : 'Evening'}</span>
           <input class="cfg-field cfg-text haz-in" type="text" data-cfg-key="briefing_evening_time" value="${this._esc(d.config?.briefing_evening_time || '19:30')}" placeholder="19:30">
           <button class="toggle-btn ${d.config?.briefing_evening_enabled ? 'on' : 'off'}" data-cfg-key="briefing_evening_enabled" data-cfg-val="${d.config?.briefing_evening_enabled ? 'false' : 'true'}">${d.config?.briefing_evening_enabled ? 'ON' : 'OFF'}</button>
         </div>
+        <!-- weekend times (#124): Sat & Sun get their own clock times; blank = weekday time -->
+        <div class="haz-row">
+          <span class="haz-label">Different times on weekends</span>
+          <button class="toggle-btn ${d.config?.briefing_weekend_separate ? 'on' : 'off'}" data-cfg-key="briefing_weekend_separate" data-cfg-val="${d.config?.briefing_weekend_separate ? 'false' : 'true'}">${d.config?.briefing_weekend_separate ? 'ON' : 'OFF'}</button>
+        </div>
+        ${d.config?.briefing_weekend_separate ? `
+        <div class="haz-row">
+          <span class="haz-label">Morning · Sat &amp; Sun</span>
+          <input class="cfg-field cfg-text haz-in" type="text" data-cfg-key="briefing_morning_time_weekend" value="${this._esc(d.config?.briefing_morning_time_weekend || '')}" placeholder="${this._esc(d.config?.briefing_morning_time || '07:30')}">
+        </div>
+        <div class="haz-row">
+          <span class="haz-label">Evening · Sat &amp; Sun</span>
+          <input class="cfg-field cfg-text haz-in" type="text" data-cfg-key="briefing_evening_time_weekend" value="${this._esc(d.config?.briefing_evening_time_weekend || '')}" placeholder="${this._esc(d.config?.briefing_evening_time || '19:30')}">
+        </div>
+        <div class="mem-sub">Blank = same time as on weekdays. On/off above applies to every day.</div>` : ''}
         <div class="haz-row">
           <span class="haz-label">Only when someone's home</span>
           <button class="toggle-btn ${d.config?.briefing_require_home !== false ? 'on' : 'off'}" data-cfg-key="briefing_require_home" data-cfg-val="${d.config?.briefing_require_home !== false ? 'false' : 'true'}">${d.config?.briefing_require_home !== false ? 'YES' : 'NO'}</button>
@@ -6961,6 +7580,8 @@ ${this._renderExcludedEntities(d)}
       </div>
       <div class="mem-sub">JARVIS's kernel brings each capability online along a shadow → parity → enforce ladder, each behind a kill-switch. Here you control those switches: the opt-in capabilities ship OFF (enable when you're ready), and the live safety guards ship ON (leave them on). Changes take effect immediately and survive a restart.</div>
       <div class="gov-body" id="gov-body"><div class="mem-sub">Loading governance switches…</div></div>
+      <div class="gov-evidence" id="gov-evidence"></div>
+      <div class="gov-stepup" id="gov-stepup"></div>
     </div>
 
   </div>
@@ -7241,7 +7862,9 @@ ${this._renderExcludedEntities(d)}
         <div class="head"><span>Persona &amp; Core</span><span class="side">IDENTITY · DIRECTIVE</span></div>
         <div class="mem-sub">Who JARVIS is and how it addresses you. A custom directive overrides the preset when set.</div>
         <div class="home-cfg">
-          <div class="cfg-row"><label>Form of address</label><input class="cfg-field cfg-text" type="text" data-cfg-key="honorific" value="${esc(c.honorific || '')}" placeholder="sir"></div>
+          <div class="cfg-row"><label>Form of address <span class="mode-bind-sub">pick one or type your own</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="honorific" list="jx-dl-honorific-form" value="${esc(c.honorific || '')}" placeholder="sir" autocomplete="off">${this._honorificDatalist('jx-dl-honorific-form')}</div>
+          <div class="cfg-row"><label>Per-person address <span class="mode-bind-sub">pick a person → their form of address (#597)</span></label>${this._renderKvMap('honorific_by_person', c.honorific_by_person, { keyType: 'entity:person', valType: 'honorific', addLabel: '+ Person', empty: 'None — everyone gets the form of address above.' })}</div>
+          <div class="cfg-row"><label>Only when sole occupant <span class="mode-bind-sub">use a person's address only when they're the only one home</span></label>${tog("honorific_require_sole_occupant", c.honorific_require_sole_occupant !== false)}</div>
           <div class="cfg-row"><label>Directive preset</label><select class="cfg-field" data-cfg-key="directive_preset">${this._opts(presets, String(c.directive_preset || ''))}</select></div>
           <div class="cfg-row"><label>Custom directive <span class="mode-bind-sub">overrides preset</span></label><textarea class="cfg-field cfg-text" data-cfg-key="directive" rows="3" placeholder="(optional) a custom standing directive">${esc(c.directive || '')}</textarea></div>
           <div class="cfg-row"><label>Use Home Assistant LLM API</label>${tog('use_hass_api', c.use_hass_api !== false)}</div>
@@ -7327,6 +7950,7 @@ ${this._renderExcludedEntities(d)}
       ollama_keep_warm:                d.config?.ollama_keep_warm !== false,
       goals_kernel_authoritative:      d.config?.goals_kernel_authoritative !== false,
       camera_audio_enabled:            !!(d.config?.camera_audio_enabled),
+      camera_listen_enabled:           !!(d.config?.camera_listen_enabled),
     };
     return `
       <!-- OPENING WATCH (settings audit) -->
@@ -7348,9 +7972,9 @@ ${this._renderExcludedEntities(d)}
           <div class="cfg-row"><label>Auto-lockdown on arm <span class="mode-bind-sub">run the sweep when the alarm arms</span></label><button class="toggle-btn ${b.lockdown_auto_on_arm ? 'on' : 'off'}" data-cfg-key="lockdown_auto_on_arm" data-cfg-val="${b.lockdown_auto_on_arm ? 'false' : 'true'}">${b.lockdown_auto_on_arm ? 'ON' : 'OFF'}</button></div>
           <div class="cfg-row"><label>Inward depth <span class="cfg-sub">rooms deep a breach must reach</span></label><input class="cfg-field cfg-num" type="number" min="1" max="10" step="1" data-cfg-key="intrusion_inward_depth" value="${d.config?.intrusion_inward_depth ?? ''}" placeholder="2"></div>
           <div class="cfg-row"><label>Spread zones <span class="cfg-sub">motion across N zones ⇒ moving through</span></label><input class="cfg-field cfg-num" type="number" min="1" max="10" step="1" data-cfg-key="intrusion_spread_zones" value="${d.config?.intrusion_spread_zones ?? ''}" placeholder="2"></div>
-          <div class="cfg-row"><label>Outdoor areas <span class="mode-bind-sub">comma-separated area ids</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="outdoor_areas" data-cfg-parse="csv" value="${csvV(d.config?.outdoor_areas)}" placeholder="back_yard, driveway"></div>
-          <div class="cfg-row"><label>Outdoor entities <span class="mode-bind-sub">comma-separated entity ids</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="outdoor_entities" data-cfg-parse="csv" value="${csvV(d.config?.outdoor_entities)}" placeholder="binary_sensor.gate_motion"></div>
-          <div class="cfg-row"><label>Indoor entities <span class="mode-bind-sub">comma-separated entity ids</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="indoor_entities" data-cfg-parse="csv" value="${csvV(d.config?.indoor_entities)}" placeholder="binary_sensor.hall_motion"></div>
+          <div class="cfg-row"><label>Outdoor areas <span class="mode-bind-sub">tap the rooms that are outdoors</span></label>${this._renderEnumMulti('outdoor_areas', (d.areasGrid || []).map(a => [a.id, a.name]), d.config?.outdoor_areas)}</div>
+          <div class="cfg-row"><label>Outdoor entities <span class="mode-bind-sub">type to find outdoor sensors</span></label>${this._renderEntityMulti('outdoor_entities', d.config?.outdoor_entities, { placeholder: 'type to find an entity…' })}</div>
+          <div class="cfg-row"><label>Indoor entities <span class="mode-bind-sub">type to find indoor sensors</span></label>${this._renderEntityMulti('indoor_entities', d.config?.indoor_entities, { placeholder: 'type to find an entity…' })}</div>
         </div>
       </div>
 
@@ -7360,9 +7984,9 @@ ${this._renderExcludedEntities(d)}
         <div class="mem-sub">Disaster watch radius, energy-mode escalation list, intercom call domains and declared appliance sensors.</div>
         <div class="home-cfg">
           <div class="cfg-row"><label>Disaster radius <span class="cfg-sub">km from home (EONET)</span></label><input class="cfg-field cfg-num" type="number" min="0" max="20000" step="10" data-cfg-key="hazard_disaster_radius_km" value="${d.config?.hazard_disaster_radius_km ?? ''}" placeholder="300"></div>
-          <div class="cfg-row"><label>Energy mode bump <span class="mode-bind-sub">comma-separated modes</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="energy_mode_bump" data-cfg-parse="csv" value="${csvV(d.config?.energy_mode_bump)}" placeholder="eco, away"></div>
+          <div class="cfg-row"><label>Energy mode bump <span class="mode-bind-sub">tap the modes that raise energy agency</span></label>${this._renderEnumMulti('energy_mode_bump', [['normal', 'Normal'], ['party', 'Party'], ['lab', 'Lab'], ['movie', 'Movie'], ['guest', 'Guest'], ['away', 'Away'], ['focus', 'Focus']].concat(Object.keys((d.config && d.config.custom_modes && typeof d.config.custom_modes === 'object') ? d.config.custom_modes : {}).map(m => [m, m])), d.config?.energy_mode_bump)}</div>
           <div class="cfg-row"><label>Call integration domains <span class="mode-bind-sub">extra VoIP/SIP domains (#554)</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="call_integration_domains" value="${esc(d.config?.call_integration_domains || '')}" placeholder="voip, sip_custom"></div>
-          <div class="cfg-row"><label>Appliance sensors <span class="mode-bind-sub">JSON map: appliance → sensor entity</span></label><textarea class="cfg-field cfg-text" data-cfg-key="appliance_sensors" data-cfg-parse="json" rows="3" placeholder="{}">${jsnV(d.config?.appliance_sensors)}</textarea></div>
+          <div class="cfg-row"><label>Appliance sensors <span class="mode-bind-sub">name an appliance → pick its power/energy sensor</span></label>${this._renderKvMap('appliance_sensors', d.config?.appliance_sensors, { keyType: 'text', valType: 'entity:sensor', addLabel: '+ Appliance', empty: 'None — appliances are auto-detected.' })}</div>
         </div>
       </div>
 
@@ -7387,7 +8011,7 @@ ${this._renderExcludedEntities(d)}
           <div class="cfg-row"><label>Interactive questions <span class="mode-bind-sub">open the mic for proactive questions</span></label><button class="toggle-btn ${b.proactive_questions_interactive ? 'on' : 'off'}" data-cfg-key="proactive_questions_interactive" data-cfg-val="${b.proactive_questions_interactive ? 'false' : 'true'}">${b.proactive_questions_interactive ? 'ON' : 'OFF'}</button></div>
           <div class="cfg-row"><label>Quiet-hours: critical push only</label><button class="toggle-btn ${b.quiet_hours_push_critical_only ? 'on' : 'off'}" data-cfg-key="quiet_hours_push_critical_only" data-cfg-val="${b.quiet_hours_push_critical_only ? 'false' : 'true'}">${b.quiet_hours_push_critical_only ? 'ON' : 'OFF'}</button></div>
           <div class="cfg-row"><label>Min away minutes <span class="cfg-sub">before an arrival counts</span></label><input class="cfg-field cfg-num" type="number" min="0" max="1440" step="1" data-cfg-key="arrival_min_away_minutes" value="${d.config?.arrival_min_away_minutes ?? ''}" placeholder="10"></div>
-          <div class="cfg-row"><label>Presence-only entities <span class="mode-bind-sub">seen for presence, never announced</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="presence_only_entities" data-cfg-parse="csv" value="${csvV(d.config?.presence_only_entities)}" placeholder="device_tracker.guest_phone"></div>
+          <div class="cfg-row"><label>Presence-only entities <span class="mode-bind-sub">seen for presence, never announced</span></label>${this._renderEntityMulti('presence_only_entities', d.config?.presence_only_entities, { placeholder: 'type to find an entity…' })}</div>
         </div>
       </div>
 
@@ -7398,9 +8022,9 @@ ${this._renderExcludedEntities(d)}
         <div class="home-cfg">
           <div class="cfg-row"><label>Keep model warm <span class="mode-bind-sub">hold the local model in VRAM</span></label><button class="toggle-btn ${b.ollama_keep_warm ? 'on' : 'off'}" data-cfg-key="ollama_keep_warm" data-cfg-val="${b.ollama_keep_warm ? 'false' : 'true'}">${b.ollama_keep_warm ? 'ON' : 'OFF'}</button></div>
           <div class="cfg-row"><label>Briefing presence context</label><button class="toggle-btn ${b.briefing_include_presence ? 'on' : 'off'}" data-cfg-key="briefing_include_presence" data-cfg-val="${b.briefing_include_presence ? 'false' : 'true'}">${b.briefing_include_presence ? 'ON' : 'OFF'}</button></div>
-          <div class="cfg-row"><label>TTS engine <span class="mode-bind-sub">"auto" picks per install</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="tts_engine" value="${esc(d.config?.tts_engine || '')}" placeholder="auto"></div>
-          <div class="cfg-row"><label>Premium TTS engine <span class="mode-bind-sub">blank = none</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="tts_premium_engine" value="${esc(d.config?.tts_premium_engine || '')}" placeholder="tts.elevenlabs"></div>
-          <div class="cfg-row"><label>Premium TTS contexts <span class="mode-bind-sub">comma-separated contexts</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="tts_premium_contexts" data-cfg-parse="csv" value="${csvV(d.config?.tts_premium_contexts)}" placeholder="briefing, alert"></div>
+          <div class="cfg-row"><label>TTS engine <span class="mode-bind-sub">"auto" picks per install</span></label><select class="cfg-field" data-cfg-key="tts_engine">${this._ttsEntityOptions(d.config?.tts_engine, { auto: true })}</select></div>
+          <div class="cfg-row"><label>Premium TTS engine <span class="mode-bind-sub">blank = none</span></label><select class="cfg-field" data-cfg-key="tts_premium_engine">${this._ttsEntityOptions(d.config?.tts_premium_engine, { auto: false, placeholder: '— none —' })}</select></div>
+          <div class="cfg-row"><label>Premium TTS contexts <span class="mode-bind-sub">tap the contexts that use the premium engine</span></label>${this._renderEnumMulti('tts_premium_contexts', [['briefing', 'Briefing'], ['camera', 'Camera'], ['doorbell', 'Doorbell'], ['recognition', 'Recognition'], ['sentinel', 'Sentinel alerts'], ['reminder', 'Reminders'], ['routine', 'Routine'], ['announcement', 'Announcements'], ['summary', 'Summary'], ['appliance', 'Appliance'], ['reply', 'Reply'], ['chat', 'Chat']], d.config?.tts_premium_contexts)}</div>
         </div>
       </div>
 
@@ -7412,9 +8036,9 @@ ${this._renderExcludedEntities(d)}
           <div class="cfg-row"><label>Trust threshold <span class="cfg-sub">cosine ≥ this ⇒ trusted</span></label><input class="cfg-field cfg-num" type="number" min="0" max="1" step="0.01" data-cfg-key="voice_local_trust_threshold" value="${d.config?.voice_local_trust_threshold ?? ''}" placeholder="0.75"></div>
           <div class="cfg-row"><label>Guess threshold <span class="cfg-sub">cosine ≥ this ⇒ panel guess</span></label><input class="cfg-field cfg-num" type="number" min="0" max="1" step="0.01" data-cfg-key="voice_local_guess_threshold" value="${d.config?.voice_local_guess_threshold ?? ''}" placeholder="0.55"></div>
           <div class="cfg-row"><label>Min samples <span class="cfg-sub">enrolled before trusting</span></label><input class="cfg-field cfg-num" type="number" min="1" max="50" step="1" data-cfg-key="voice_local_min_samples" value="${d.config?.voice_local_min_samples ?? ''}" placeholder="2"></div>
-          <div class="cfg-row"><label>Voice-confirm entities <span class="mode-bind-sub">comma-separated entity ids</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="voice_confirm_entities" data-cfg-parse="csv" value="${csvV(d.config?.voice_confirm_entities)}" placeholder="lock.front_door"></div>
-          <div class="cfg-row"><label>Satellite audio-out <span class="mode-bind-sub">JSON map: satellite → media_player</span></label><textarea class="cfg-field cfg-text" data-cfg-key="satellite_audio_out" data-cfg-parse="json" rows="3" placeholder="{}">${jsnV(d.config?.satellite_audio_out)}</textarea></div>
-          <div class="cfg-row"><label>Satellite start action <span class="mode-bind-sub">JSON map: satellite → service/data</span></label><textarea class="cfg-field cfg-text" data-cfg-key="satellite_start_action" data-cfg-parse="json" rows="3" placeholder="{}">${jsnV(d.config?.satellite_start_action)}</textarea></div>
+          <div class="cfg-row"><label>Voice-confirm entities <span class="mode-bind-sub">type to find locks / covers / alarms to confirm first</span></label>${this._renderEntityMulti('voice_confirm_entities', d.config?.voice_confirm_entities, { placeholder: 'type to find an entity…' })}</div>
+          <div class="cfg-row"><label>Satellite audio-out <span class="mode-bind-sub">pick a satellite → the speaker it should play through</span></label>${this._renderKvMap('satellite_audio_out', d.config?.satellite_audio_out, { keyType: 'satellite', valType: 'media_player', addLabel: '+ Satellite', empty: 'None — satellites use their own audio.' })}</div>
+          <div class="cfg-row"><label>Satellite start action <span class="mode-bind-sub">pick a satellite → the service to start its mic (ESPHome fallback)</span></label>${this._renderKvMap('satellite_start_action', d.config?.satellite_start_action, { keyType: 'satellite', valType: 'service', addLabel: '+ Satellite', empty: 'None — native start_conversation is used.' })}</div>
         </div>
       </div>
 
@@ -7434,7 +8058,7 @@ ${this._renderExcludedEntities(d)}
         <div class="mem-sub">Kernel goal authority, biometric wellbeing entities and custom operational-mode definitions.</div>
         <div class="home-cfg">
           <div class="cfg-row"><label>Goals kernel authoritative <span class="mode-bind-sub">kernel Plan owns goal step state</span></label><button class="toggle-btn ${b.goals_kernel_authoritative ? 'on' : 'off'}" data-cfg-key="goals_kernel_authoritative" data-cfg-val="${b.goals_kernel_authoritative ? 'false' : 'true'}">${b.goals_kernel_authoritative ? 'ON' : 'OFF'}</button></div>
-          <div class="cfg-row"><label>Biometric entities <span class="mode-bind-sub">JSON map: metric → sensor entity</span></label><textarea class="cfg-field cfg-text" data-cfg-key="biometric_entities" data-cfg-parse="json" rows="3" placeholder="{}">${jsnV(d.config?.biometric_entities)}</textarea></div>
+          <div class="cfg-row"><label>Biometric entities <span class="mode-bind-sub">name a metric (heart_rate, sleep_stage…) → pick its sensor</span></label>${this._renderKvMap('biometric_entities', d.config?.biometric_entities, { keyType: 'text', valType: 'entity:sensor', addLabel: '+ Metric', empty: 'None — biometrics are auto-detected.' })}</div>
           <div class="cfg-row"><label>Custom modes <span class="mode-bind-sub">JSON map: mode name → definition</span></label><textarea class="cfg-field cfg-text" data-cfg-key="custom_modes" data-cfg-parse="json" rows="3" placeholder="{}">${jsnV(d.config?.custom_modes)}</textarea></div>
         </div>
       </div>
@@ -7442,12 +8066,15 @@ ${this._renderExcludedEntities(d)}
       <!-- CAMERA AUDIO — TWO-WAY (talk half, #552) -->
       <div class="panel">
         <div class="head"><span>Camera Audio (Two-Way)</span><span class="side">INTERCOM</span></div>
-        <div class="mem-sub">Let JARVIS speak through a camera's speaker via go2rtc's backchannel (Frigate or HA go2rtc). Runs on the LAN, so it works even remotely over Nabu Casa. Ships <b>muted</b> — nothing speaks through a camera until you turn this on. Listen-only cameras (e.g. Nest) are refused automatically. Use the <code>jarvis.camera_speak</code> service (camera + message) once configured.</div>
+        <div class="mem-sub">Let JARVIS speak through a camera's speaker via go2rtc's backchannel (Frigate or HA go2rtc). Runs on the LAN, so it works even remotely over Nabu Casa. Ships <b>muted</b> — nothing speaks through a camera until you turn this on. Listen-only cameras (e.g. Nest) are refused automatically. Use the <code>jarvis.camera_speak</code> service (camera + message) once configured. <b>Listening</b> is the reverse direction — JARVIS can hear a camera on demand (<code>listen_to_camera</code>): a short, bounded capture that's transcribed, never continuous. It ships <b>off</b> and is separately gated below.</div>
         <div class="home-cfg">
           <div class="cfg-row"><label>Camera audio <span class="mode-bind-sub">master gate — muted until requested</span></label><button class="toggle-btn ${b.camera_audio_enabled ? 'on' : 'off'}" data-cfg-key="camera_audio_enabled" data-cfg-val="${b.camera_audio_enabled ? 'false' : 'true'}" data-confirm="Allow JARVIS to speak through your camera speakers? This opens an outbound audio backchannel to configured cameras via go2rtc. It never listens — only speaks — and listen-only cameras are refused. Enable camera talkback?">${b.camera_audio_enabled ? 'ON' : 'OFF'}</button></div>
           <div class="cfg-row"><label>go2rtc base URL <span class="mode-bind-sub">default http://127.0.0.1:1984</span></label><input class="cfg-field cfg-text" type="text" data-cfg-key="go2rtc_base_url" value="${esc(d.config?.go2rtc_base_url || '')}" placeholder="http://127.0.0.1:1984"></div>
-          <div class="cfg-row"><label>Backchannel stream map <span class="mode-bind-sub">JSON: camera entity/name → go2rtc stream</span></label><textarea class="cfg-field cfg-text" data-cfg-key="camera_backchannel_map" data-cfg-parse="json" rows="3" placeholder='{"camera.garage": "Garage_2"}'>${jsnV(d.config?.camera_backchannel_map)}</textarea></div>
-          <div class="cfg-row"><label>Backchannel groups <span class="mode-bind-sub">JSON: camera → shared-NVR lock group</span></label><textarea class="cfg-field cfg-text" data-cfg-key="camera_backchannel_groups" data-cfg-parse="json" rows="3" placeholder='{"camera.garage": "lorex_nvr", "camera.well": "lorex_nvr"}'>${jsnV(d.config?.camera_backchannel_groups)}</textarea></div>
+          <div class="cfg-row"><label>Backchannel stream map <span class="mode-bind-sub">pick a camera → type its go2rtc stream name</span></label>${this._renderKvMap('camera_backchannel_map', d.config?.camera_backchannel_map, { keyType: 'camera', valType: 'text', addLabel: '+ Camera', empty: 'None — the camera name is used.' })}</div>
+          <div class="cfg-row"><label>Backchannel groups <span class="mode-bind-sub">pick a camera → type its shared-NVR lock group</span></label>${this._renderKvMap('camera_backchannel_groups', d.config?.camera_backchannel_groups, { keyType: 'camera', valType: 'text', addLabel: '+ Camera', empty: 'None — each camera talks independently.' })}</div>
+          <div class="cfg-row"><label>Listen to cameras <span class="mode-bind-sub">master gate — off until requested (#552)</span></label><button class="toggle-btn ${b.camera_listen_enabled ? 'on' : 'off'}" data-cfg-key="camera_listen_enabled" data-cfg-val="${b.camera_listen_enabled ? 'false' : 'true'}" data-confirm="Allow JARVIS to LISTEN to your cameras? When you ask (e.g. 'can you hear anyone in the garage'), JARVIS captures a few seconds of that camera's audio and transcribes it. It only listens on demand for a short, bounded window — never continuously. Enable camera listening?">${b.camera_listen_enabled ? 'ON' : 'OFF'}</button></div>
+          <div class="cfg-row"><label>Listen source map <span class="mode-bind-sub">pick a camera → type an RTSP URL with audio (optional override)</span></label>${this._renderKvMap('camera_listen_source', d.config?.camera_listen_source, { keyType: 'camera', valType: 'text', addLabel: '+ Camera', empty: 'None — the camera’s own stream is used.' })}</div>
+          <div class="cfg-row"><label>Listen STT engine <span class="mode-bind-sub">entity to transcribe with; blank = your voice delegate / any stt.*</span></label><select class="cfg-field" data-cfg-key="camera_listen_stt">${this._sttEntityOptions(d.config?.camera_listen_stt)}</select></div>
         </div>
       </div>
     `;
@@ -7663,7 +8290,7 @@ ${this._renderExcludedEntities(d)}
         if (sec && sec !== this._settingsSection) {
           this._settingsSection = sec;
           this._applySettingsSections();
-          if (sec === "governance") this._fetchEnforcement();
+          if (sec === "governance") { this._fetchEnforcement(); this._fetchShadowEvidence(); this._fetchStepUp(); }
         }
       });
     });
@@ -7671,6 +8298,8 @@ ${this._renderExcludedEntities(d)}
     if (this._currentTab === "settings") {
       this._applySettingsSections();
       this._fetchEnforcement();   // populate the Governance tab's switches
+      this._fetchShadowEvidence();   // + the observe-only shadows' accrued evidence
+      this._fetchStepUp();           // + the step-up authentication card
     }
 
     // Global search (issue #209) — header box over entities + sections.
@@ -8048,7 +8677,7 @@ ${this._renderExcludedEntities(d)}
         try {
           await this._hass.callWS({ type: "jarvis/goal_action", goal_id: gid, action: "cancel" });
           this._toast("✓ goal cancelled", "ok");
-          await this._fetchLiveData();
+          await this._fetchAndRender();   // #643: force a re-render so the Goals card updates
         } catch (err) {
           this._toast(`✗ cancel — ${err?.message || err}`, "err");
           e.currentTarget.disabled = false;
@@ -8066,7 +8695,7 @@ ${this._renderExcludedEntities(d)}
         try {
           await this._hass.callWS({ type: "jarvis/goal_action", goal_id: gid, action: "delete" });
           this._toast("✓ goal deleted", "ok");
-          await this._fetchLiveData();
+          await this._fetchAndRender();   // #643: force a re-render so the Goals card updates
         } catch (err) {
           this._toast(`✗ delete — ${err?.message || err}`, "err");
           e.currentTarget.disabled = false;
@@ -8086,7 +8715,11 @@ ${this._renderExcludedEntities(d)}
         await this._hass.callWS({ type: "jarvis/goal_action", action: "create", outcome });
         this._toast("✓ goal added", "ok");
         if (goalInput) goalInput.value = "";
-        await this._fetchLiveData();
+        // #643: the create succeeds but _fetchLiveData() only patches the DOM (no
+        // Goals-card refresh unless the area count changed), so the card kept
+        // showing "No goals yet" with the input/button stuck disabled. Force a
+        // full re-render so the new goal shows and the controls are restored.
+        await this._fetchAndRender();
       } catch (err) {
         this._toast(`✗ add — ${err?.message || err}`, "err");
         if (goalBtn) goalBtn.disabled = false;
@@ -8208,6 +8841,8 @@ ${this._renderExcludedEntities(d)}
     _exclDel('excl-ent-del', 'excluded_entities');
     _exclDel('excl-dom-del', 'excluded_domains');
     _exclDel('excl-lab-del', 'excluded_labels');
+
+    this._wirePickers();
 
     this._wireConfigToggles(this.shadowRoot);
 
@@ -8475,6 +9110,30 @@ ${this._renderExcludedEntities(d)}
       }
     });
 
+    // Fast Chat diagnostics (#726): fill the read-only status line, and wire the
+    // opt-in "Test fast model" button (admin-only connectivity check, no download).
+    if (this.shadowRoot.querySelector("[data-fast-status]")) this._loadFastChatStatus();
+    const fcTest = this.shadowRoot.querySelector("[data-fast-test]");
+    if (fcTest && !fcTest._wired) {
+      fcTest._wired = true;
+      fcTest.addEventListener("click", async () => {
+        const out = this.shadowRoot.querySelector("[data-fast-test-result]");
+        if (!this._hass) return;
+        fcTest.disabled = true;
+        if (out) { out.textContent = "Checking…"; out.className = "fast-chat-test-result"; }
+        try {
+          const res = await this._hass.callWS({ type: "jarvis/fast_chat_test" });
+          const detail = (res && res.detail) || "No response.";
+          if (out) { out.textContent = detail; out.className = "fast-chat-test-result " + (res && res.ok ? "ok" : "warn"); }
+          this._toast(res && res.ok ? "✓ fast model reachable" : "Fast model check — see result", res && res.ok ? "ok" : "warn");
+        } catch (e) {
+          if (out) { out.textContent = "Check failed — see Home Assistant logs."; out.className = "fast-chat-test-result warn"; }
+        } finally {
+          fcTest.disabled = false;
+        }
+      });
+    }
+
     // Notify device dropdown
     const notifySel = this.shadowRoot.querySelector("#notify-select");
     if (notifySel) {
@@ -8674,6 +9333,149 @@ ${this._renderExcludedEntities(d)}
     this._wireFloorPlanControls();
   }
 
+  // Wire the config pickers (9.244.0). Container-level event delegation so rows
+  // added after render still work, and idempotent per element (_pw flag) so a
+  // re-render re-wires fresh DOM without double-binding. Saves mirror the old
+  // text fields exactly: multi-selects save a list, map editors save an object.
+  _wirePickers() {
+    const sr = this.shadowRoot;
+    if (!sr) return;
+    const saveList = async (key, arr) => {
+      if (this._liveData && this._liveData.config) this._liveData.config[key] = arr;
+      await this._saveConfig(key, arr);
+      await this._fetchAndRender();
+    };
+    const saveMap = async (key, obj) => {
+      if (this._liveData && this._liveData.config) this._liveData.config[key] = obj;
+      await this._saveConfig(key, obj);
+      await this._fetchAndRender();
+    };
+
+    // ── Entity multi-select: type-to-search add + removable chips ──
+    sr.querySelectorAll('.jx-emulti').forEach(cont => {
+      if (cont._pw) return; cont._pw = true;
+      const key = cont.getAttribute('data-mkey');
+      const domain = (cont.getAttribute('data-mdomain') || '').replace(/\.$/, '');
+      const curArr = () => this._asList((this._data().config || {})[key]);
+      const addVal = () => {
+        const inp = cont.querySelector('.jx-emadd-input');
+        const val = inp && inp.value.trim();
+        if (!val) return;
+        if (!(this._hass && this._hass.states && this._hass.states[val])) {
+          this._toast('"' + val + '" is not a known entity id', 'err'); return;
+        }
+        if (domain && val.split('.')[0] !== domain) {
+          this._toast('"' + val + '" is not a ' + domain + ' entity', 'err'); return;
+        }
+        const arr = curArr();
+        if (!arr.includes(val)) { arr.push(val); saveList(key, arr); }
+        else if (inp) inp.value = '';
+      };
+      cont.querySelector('.jx-emadd-btn')?.addEventListener('click', addVal);
+      cont.querySelector('.jx-emadd-input')?.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') { e.preventDefault(); addVal(); }
+      });
+      cont.addEventListener('click', (e) => {
+        const del = e.target.closest && e.target.closest('.jx-emdel');
+        if (!del) return;
+        const v = del.getAttribute('data-val');
+        saveList(key, curArr().filter(x => x !== v));
+      });
+    });
+
+    // ── Fixed-enum / area toggle multi-select ──
+    sr.querySelectorAll('.jx-enum').forEach(cont => {
+      if (cont._pw) return; cont._pw = true;
+      const key = cont.getAttribute('data-mkey');
+      cont.addEventListener('click', (e) => {
+        const btn = e.target.closest && e.target.closest('.jx-enum-opt');
+        if (!btn) return;
+        const v = btn.getAttribute('data-val');
+        const arr = this._asList((this._data().config || {})[key]).map(String);
+        const i = arr.indexOf(String(v));
+        if (i >= 0) arr.splice(i, 1); else arr.push(v);
+        saveList(key, arr);
+      });
+    });
+
+    // ── Key → value map editor ──
+    sr.querySelectorAll('.jx-map').forEach(cont => {
+      if (cont._pw) return; cont._pw = true;
+      const key = cont.getAttribute('data-mkey');
+      const ktype = cont.getAttribute('data-ktype');
+      const vtype = cont.getAttribute('data-vtype');
+      const collect = () => {
+        const out = {};
+        cont.querySelectorAll('.jx-map-row').forEach(row => {
+          const k = (row.querySelector('.jx-mk')?.value || '').trim();
+          let v = row.querySelector('.jx-mv')?.value;
+          v = (v == null ? '' : String(v).trim());
+          if (k && v !== '') out[k] = v;
+        });
+        return out;
+      };
+      cont.addEventListener('change', (e) => {
+        if (e.target.closest && (e.target.closest('.jx-mk') || e.target.closest('.jx-mv'))) saveMap(key, collect());
+      });
+      cont.addEventListener('click', (e) => {
+        const t = e.target;
+        if (t.closest && t.closest('.jx-mdel')) {
+          const row = t.closest('.jx-map-row'); if (row) row.remove();
+          saveMap(key, collect()); return;
+        }
+        if (t.closest && t.closest('.jx-madd')) {
+          const rowsWrap = cont.querySelector('.jx-map-rows');
+          const emptyEl = rowsWrap.querySelector('.jx-map-empty'); if (emptyEl) emptyEl.remove();
+          const div = document.createElement('div');
+          div.className = 'jx-map-row';
+          div.innerHTML = this._mapKeyControl(ktype, '') + '<span class="jx-arrow">→</span>' + this._mapValControl(vtype, '') + '<button class="ctrl jx-mdel" type="button" title="Remove">×</button>';
+          rowsWrap.appendChild(div);
+        }
+      });
+    });
+
+    // ── HD/SD stream sources editor (camera → [{label, src}]) ──
+    sr.querySelectorAll('.jx-streams').forEach(cont => {
+      if (cont._pw) return; cont._pw = true;
+      const key = cont.getAttribute('data-mkey');
+      const collect = () => {
+        const out = {};
+        cont.querySelectorAll('.jx-stream-cam').forEach(camEl => {
+          const cam = (camEl.querySelector('.jx-stream-key')?.value || '').trim();
+          if (!cam) return;
+          const list = [];
+          camEl.querySelectorAll('.jx-stream-sub').forEach(sub => {
+            const src = (sub.querySelector('.jx-stream-src')?.value || '').trim();
+            if (!src) return;
+            const label = (sub.querySelector('.jx-stream-label')?.value || '').trim() || src.split('.').pop();
+            list.push({ label, src });
+          });
+          if (list.length) out[cam] = list;
+        });
+        return out;
+      };
+      cont.addEventListener('change', (e) => {
+        if (e.target.closest && (e.target.closest('.jx-stream-key') || e.target.closest('.jx-stream-src') || e.target.closest('.jx-stream-label'))) saveMap(key, collect());
+      });
+      cont.addEventListener('click', (e) => {
+        const t = e.target;
+        if (t.closest && t.closest('.jx-stream-del')) { const sub = t.closest('.jx-stream-sub'); if (sub) sub.remove(); saveMap(key, collect()); return; }
+        if (t.closest && t.closest('.jx-cam-del')) { const cam = t.closest('.jx-stream-cam'); if (cam) cam.remove(); saveMap(key, collect()); return; }
+        if (t.closest && t.closest('.jx-stream-add')) {
+          const camEl = t.closest('.jx-stream-cam'); const subs = camEl && camEl.querySelector('.jx-stream-subs');
+          if (subs) { const div = document.createElement('div'); div.innerHTML = this._streamSubRow({}); if (div.firstChild) subs.appendChild(div.firstChild); }
+          return;
+        }
+        if (t.closest && t.closest('.jx-cam-add')) {
+          const rows = cont.querySelector('.jx-streams-rows');
+          const empty = rows.querySelector('.pl-empty'); if (empty) empty.remove();
+          const div = document.createElement('div'); div.innerHTML = this._streamCamRow('', []); if (div.firstChild) rows.appendChild(div.firstChild);
+          return;
+        }
+      });
+    });
+  }
+
   // Re-render the floor-plan editor AND re-wire every control (not just drag), so
   // floor switching, Add Room, delete, etc. keep working after each update (v7.94.0).
   _rerenderFloorEditor() {
@@ -8831,7 +9633,7 @@ ${this._renderExcludedEntities(d)}
       fpProp.addEventListener("click", () => {
         const cur = this._propertyPts();
         if (cur.length >= 3) {
-          if (confirm("Remove the property boundary?")) { this._setProperty([]); this._rerenderFloorEditor(); this._toast("Property boundary cleared", "ok"); }
+          if (confirm(this._t("Remove the property boundary?"))) { this._setProperty([]); this._rerenderFloorEditor(); this._toast("Property boundary cleared", "ok"); }
           return;
         }
         const floor = this._editorFloor || '1f';
@@ -9322,7 +10124,7 @@ ${this._renderExcludedEntities(d)}
         const idx = parseInt(g.getAttribute("data-idx"));
         const rm = rooms[idx];
         if (!rm) return;
-        if (confirm("Delete '" + rm.name + "' from floor plan?")) {
+        if (confirm(self._t("Delete '{t}' from floor plan?", { t: rm.name }))) {
           rooms.splice(idx, 1);
           self._fpSelIdx = null;
           redraw();
@@ -9446,7 +10248,7 @@ ${this._renderExcludedEntities(d)}
         e.preventDefault();
         const ci = parseInt(g.getAttribute("data-cam-idx"));
         const arr = self._camsFor(floor);
-        if (arr[ci] && confirm("Delete this camera?")) { arr.splice(ci, 1); redraw(); self._toast("Camera removed", "ok"); }
+        if (arr[ci] && confirm(self._t("Delete this camera?"))) { arr.splice(ci, 1); redraw(); self._toast("Camera removed", "ok"); }
       });
     });
 
@@ -9466,7 +10268,7 @@ ${this._renderExcludedEntities(d)}
         e.preventDefault();
         const ei = parseInt(g.getAttribute("data-ent-idx"));
         const arr = self._entsFor(floor);
-        if (arr[ei] && confirm("Remove this device from the plan?")) { arr.splice(ei, 1); redraw(); self._toast("Device removed", "ok"); }
+        if (arr[ei] && confirm(self._t("Remove this device from the plan?"))) { arr.splice(ei, 1); redraw(); self._toast("Device removed", "ok"); }
       });
     });
 
@@ -9484,7 +10286,7 @@ ${this._renderExcludedEntities(d)}
         e.preventDefault();
         const oi = parseInt(g.getAttribute("data-op-i"));
         const arr = self._elemsFor(floor);
-        if (arr[oi] && confirm("Delete this opening?")) { arr.splice(oi, 1); redraw(); self._toast("Opening removed", "ok"); }
+        if (arr[oi] && confirm(self._t("Delete this opening?"))) { arr.splice(oi, 1); redraw(); self._toast("Opening removed", "ok"); }
       });
     });
 
@@ -9709,8 +10511,14 @@ ${this._renderExcludedEntities(d)}
       this._activeCam = remembered ? stored : this._cams[0].entity_id;
       this._manualCam = this._activeCam;
     }
+    // Restore remembered HD/SD stream picks (per-browser; 9.221.0). Safe to fail.
+    try {
+      const store = JSON.parse(window.localStorage.getItem("jarvis_cam_streams") || "{}");
+      if (store && typeof store === "object") this._camStreamPick = store;
+    } catch (_) {}
     this._lastCamKey = "";  // a full render replaced the feed node — force re-attach
     this._renderCamSelector();
+    this._renderCamQuality();
     this._renderCameraFeed();
   }
 
@@ -9728,15 +10536,70 @@ ${this._renderExcludedEntities(d)}
       chip.addEventListener("click", () => this._selectCam(chip.getAttribute("data-cam"))));
   }
 
+  // HD/SD stream selector (9.221.0): a chip row for the active camera's
+  // declared streams. Shown only when a camera offers ≥2 — a single stream (or
+  // none) needs no switch, so the row collapses. The active chip reflects the
+  // current _camSource; clicking swaps it live.
+  _renderCamQuality() {
+    const row = this.shadowRoot?.getElementById("cam-quality");
+    if (!row) return;
+    const entity = this._activeCam;
+    const streams = entity ? this._camStreamsFor(entity) : [];
+    if (!entity || streams.length < 2) { row.innerHTML = ""; return; }
+    const cur = this._camSource(entity);
+    row.innerHTML = streams.map(s =>
+      `<span class="qualchip ${s.src === cur ? 'on' : ''}" data-src="${this._esc(s.src)}" title="${this._esc(s.src)}">${this._esc(String(s.label).toUpperCase().slice(0, 10))}</span>`
+    ).join("");
+    row.querySelectorAll(".qualchip[data-src]").forEach(chip =>
+      chip.addEventListener("click", () => this._selectStream(entity, chip.getAttribute("data-src"))));
+  }
+
+  // Pick a stream (quality) for a camera. Per-browser preference, remembered
+  // across tab navigation / panel re-creation like the active-camera pick;
+  // safe to fail. Re-attaches the feed to the chosen source at once.
+  _selectStream(entity, src) {
+    if (!entity || !src) return;
+    const streams = this._camStreamsFor(entity);
+    if (!streams.some(s => s.src === src)) return;   // ignore stale/unknown
+    this._camStreamPick[entity] = src;
+    try {
+      const store = JSON.parse(window.localStorage.getItem("jarvis_cam_streams") || "{}");
+      store[entity] = src;
+      window.localStorage.setItem("jarvis_cam_streams", JSON.stringify(store));
+    } catch (_) {}
+    this._renderCamQuality();
+    this._renderCameraFeed();
+  }
+
   _camToken(entity) {
     const st = this._hass && this._hass.states && this._hass.states[entity];
     return st && st.attributes ? st.attributes.access_token : null;
+  }
+
+  // Configured selectable streams for a camera (HD/SD selector, 9.221.0):
+  // [{label, src}, …] from config.camera_streams, or [] when none. Malformed
+  // entries are dropped so the UI never renders a broken chip.
+  _camStreamsFor(entity) {
+    const map = (this._liveData && this._liveData.config && this._liveData.config.camera_streams) || {};
+    const list = map[entity];
+    if (!Array.isArray(list)) return [];
+    return list.filter(s => s && typeof s === "object" && s.src)
+               .map(s => ({ label: String(s.label || String(s.src).split(".").pop()), src: String(s.src) }));
   }
 
   _camSource(entity) {
     // Mirrors server-side resolve_camera_source: camera_overrides maps a
     // camera to its frame source (e.g. a go2rtc/Frigate restream of a Nest
     // cam). Chip identity stays the original; pixels come from the source.
+    // HD/SD selector (9.221.0): when a camera declares selectable streams, the
+    // viewer's live pick (or the first/HD entry) wins — a pure viewer-side
+    // preference. A camera with no camera_streams behaves exactly as before.
+    const streams = this._camStreamsFor(entity);
+    if (streams.length) {
+      const pick = this._camStreamPick && this._camStreamPick[entity];
+      if (pick && streams.some(s => s.src === pick)) return pick;
+      return streams[0].src;
+    }
     const ov = (this._liveData && this._liveData.config && this._liveData.config.camera_overrides) || {};
     return ov[entity] || entity;
   }
@@ -9852,7 +10715,16 @@ ${this._renderExcludedEntities(d)}
         <button class="cam-diag-btn" id="cam-disable-all">Disable all</button>
       </span>
     </div>`;
-    return head + cams.map(c => {
+    // HD/SD stream selector config (9.221.0): a camera → [{label,src}] map that
+    // gives the live camera tile a quality switch. First entry is the default
+    // (HD); saved via the generic cfg-field JSON handler. Blank = no selector.
+    const streams = (d.config && d.config.camera_streams && typeof d.config.camera_streams === "object")
+      ? d.config.camera_streams : {};
+    const streamsEditor = `<div class="cfg-row camset-streams">
+      <label>HD/SD stream sources <span class="mode-bind-sub">pick a camera → add quality rows (label + source camera); first row is the default (HD)</span></label>
+      ${this._renderStreamsMap('camera_streams', streams)}
+    </div>`;
+    return head + streamsEditor + cams.map(c => {
       const enabled = c.enabled !== false;
       const custom = names[c.entity_id] || "";
       const mode = c.location_mode || "auto";
@@ -11378,7 +12250,7 @@ ${this._renderExcludedEntities(d)}
       btn.addEventListener("click", async () => {
         const src = btn.getAttribute("data-src");
         if (!src || !this._hass) return;
-        if (!window.confirm(`Remove "${src}" from the library? This deletes the file and its indexed chunks.`)) return;
+        if (!window.confirm(this._t('Remove "{t}" from the library? This deletes the file and its indexed chunks.', { t: src }))) return;
         try {
           await this._hass.callWS({ type: "jarvis/documents", action: "delete", filename: src });
           this._toast(`✓ removed ${src}`, "ok");
@@ -11724,7 +12596,15 @@ ${this._renderExcludedEntities(d)}
         .map(([p, n]) => `${esc(p)}×${n}`).join("  ") || "none";
       const lines = [];
       lines.push(`<div class="cam-diag-line">${tileLine}</div>`);
-      lines.push(`<div class="cam-diag-line"><b>HA CAMERAS</b> ${plats}${/nest/.test(plats) ? "" : "  <span class='cam-diag-bad'>— NO nest-platform entities: the Google Nest integration isn't delivering cameras to HA. Fix that first (SDM credentials / integration setup); JARVIS can only consume what HA has.</span>"}</div>`);
+      // #650: no Nest cameras is normal — Reolink / Synology / ONVIF / generic
+      // cameras all work — so don't cry wolf about Google Nest SDM credentials
+      // when the user doesn't use Nest at all. Show a neutral N/A note instead of
+      // a red error (the per-tier probe below reports the selected camera's real
+      // health regardless of platform).
+      const _nestNote = /nest/.test(plats)
+        ? ""
+        : "  <span class='cam-diag-hint'>— no Nest cameras (N/A)</span>";
+      lines.push(`<div class="cam-diag-line"><b>HA CAMERAS</b> ${plats}${_nestNote}</div>`);
       const p = res?.probe;
       if (p) {
         lines.push(`<div class="cam-diag-line"><b>${esc(p.entity_id)}</b>  state=${esc(p.state)}  platform=${esc(p.platform || "?")}${p.attrs?.frontend_stream_type ? "  stream=" + esc(p.attrs.frontend_stream_type) : ""}</div>`);
@@ -11848,6 +12728,7 @@ ${this._renderExcludedEntities(d)}
     // re-creation (#231). Per-browser preference; safe to fail.
     try { window.localStorage.setItem("jarvis_active_cam", entity); } catch (_) {}
     this._renderCamSelector();
+    this._renderCamQuality();
     this._renderCameraFeed();
   }
 
@@ -11951,6 +12832,14 @@ ${this._renderExcludedEntities(d)}
     background-size: 44px 44px, 44px 44px, 100% 100%, 100% 100%;
     background-attachment: fixed;
     color: #e2e8f0;
+    /* The panel is a dark surface. Declaring the scheme makes the browser render
+       native form controls — above all the <option> popup of every <select> —
+       in dark mode, so option lists aren't light-text-on-white. Without it the
+       shadow root inherits the light scheme and native popups render light; that
+       is why the appliance (#716) and faces (#717, desktop Firefox/Edge) dropdown
+       lists were near-invisible. Fixes the whole class in one place; the explicit
+       option colour pairs below stay as belt-and-suspenders for older engines. */
+    color-scheme: dark;
     font-family: 'Space Grotesk', 'Rajdhani', 'Segoe UI', sans-serif;
     --bg:         #060a13;
     --bg-panel:   rgba(10, 18, 36, 0.45);
@@ -12020,6 +12909,10 @@ ${this._renderExcludedEntities(d)}
     -webkit-backdrop-filter: blur(16px);
     box-shadow: 0 8px 32px 0 rgba(0, 0, 0, 0.37);
     position: relative;
+    /* backdrop-filter makes the masthead its own stacking context, so the
+       search dropdown's z-index only counted inside it and the tab bar below
+       painted over the results: clicks hit a tab instead of the result. */
+    z-index: 70;
   }
   .status-badge {
     font-family: var(--font-mono);
@@ -12531,6 +13424,28 @@ ${this._renderExcludedEntities(d)}
     color: var(--text);
   }
   .floor-tab.active {
+    border-color: var(--cyan);
+    color: var(--cyan);
+    background: rgba(0, 242, 254, 0.08);
+    box-shadow: 0 0 10px rgba(0, 242, 254, 0.15);
+  }
+  /* #676: Residence 3D overlay toggles (Devices / Cameras) */
+  .res-overlays { display: flex; gap: 4px; }
+  .res-overlay-tog {
+    padding: 5px 14px;
+    border: 1px solid var(--line);
+    border-radius: 20px;
+    background: transparent;
+    color: var(--text-dim);
+    font-family: var(--font-display);
+    font-size: 9px;
+    letter-spacing: 0.18em;
+    text-transform: uppercase;
+    cursor: pointer;
+    transition: all 0.25s;
+  }
+  .res-overlay-tog:hover { border-color: var(--cyan-dim); color: var(--text); }
+  .res-overlay-tog.active {
     border-color: var(--cyan);
     color: var(--cyan);
     background: rgba(0, 242, 254, 0.08);
@@ -13100,6 +14015,8 @@ ${this._renderExcludedEntities(d)}
   .camset-id { font-family: var(--font-mono); font-size: 9px; color: var(--text-dim); letter-spacing: 0.04em; margin-bottom: 6px; display: flex; align-items: center; gap: 8px; }
   .camset-head { display: flex; justify-content: space-between; align-items: center; margin-bottom: 12px; font-family: var(--font-mono); font-size: 10px; color: var(--text-dim); letter-spacing: 0.04em; }
   .camset-bulk { display: flex; gap: 6px; }
+  .camset-streams { margin-bottom: 12px; padding-bottom: 12px; border-bottom: 1px dashed var(--line); }
+  .camset-streams textarea { width: 100%; box-sizing: border-box; }
   .cam-enable-toggle { flex-shrink: 0; min-width: 34px; padding: 2px 8px; border-radius: var(--radius); font-family: var(--font-mono); font-size: 9px; font-weight: 600; letter-spacing: 0.08em; cursor: pointer; }
   .cam-enable-toggle.on { background: var(--cyan-faint); color: var(--cyan); border: 1px solid var(--cyan-dim); }
   .cam-enable-toggle.off { background: rgba(120,140,160,0.08); color: var(--text-faint); border: 1px solid var(--line); }
@@ -13289,7 +14206,12 @@ ${this._renderExcludedEntities(d)}
   .log-entries::-webkit-scrollbar-thumb { background: var(--cyan-dim); border-radius: 3px; }
   .log-entry {
     display: grid;
-    grid-template-columns: 60px 70px 1fr;
+    /* Tag column must fit the widest category tag. Categories are open-ended
+       (the backend emits arbitrary tags like WORKING_MEMORY, not just the ones
+       in cc{}), so this was 70px and long tags overflowed into the message,
+       overlapping it. 120px holds WORKING_MEMORY; longer tags clip cleanly via
+       .log-cat's ellipsis rather than bleeding over. */
+    grid-template-columns: 60px 120px 1fr;
     gap: 10px;
     padding: 6px 10px;
     background: var(--bg-elev);
@@ -13316,7 +14238,13 @@ ${this._renderExcludedEntities(d)}
     font-weight: 600;
     font-size: 10px;
     letter-spacing: 0.08em;
+    /* Stay on one line and never spill into the message. If a tag is wider than
+       its track, clip with an ellipsis (min-width:0 lets the grid cell shrink so
+       the ellipsis engages); the full tag stays available via the title attr. */
     white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    min-width: 0;
   }
   .log-msg {
     color: var(--text);
@@ -13610,6 +14538,25 @@ ${this._renderExcludedEntities(d)}
     text-transform: uppercase;
   }
   .model-thinking-row .toggle-btn { font-size: 9px; padding: 4px 10px; }
+  /* Fast Chat status + routing preview (#726) */
+  .fast-chat-status { grid-column: 1 / -1; font-family: var(--font-mono); font-size: 10px;
+    margin-top: 4px; padding: 6px 8px; border: 1px solid var(--line);
+    border-radius: 6px; background: rgba(0, 242, 254, 0.03); }
+  .fast-chat-status .fc-state { display: flex; align-items: flex-start; gap: 8px; }
+  .fast-chat-status .fc-badge { flex: 0 0 auto; font-weight: 700; letter-spacing: 0.06em;
+    padding: 1px 6px; border-radius: 4px; border: 1px solid var(--line-hot); color: var(--text); }
+  .fast-chat-status .fc-badge.ok { color: var(--green); border-color: var(--green); }
+  .fast-chat-status .fc-badge.warn { color: var(--amber); border-color: var(--amber); }
+  .fast-chat-status .fc-reason { opacity: 0.85; line-height: 1.4; text-transform: none; }
+  .fast-chat-status .fc-preview { margin-top: 6px; display: flex; flex-direction: column; gap: 2px; }
+  .fast-chat-status .fc-prev-head { opacity: 0.6; text-transform: uppercase; letter-spacing: 0.05em; }
+  .fast-chat-status .fc-prev-row { display: flex; justify-content: space-between; gap: 10px; }
+  .fast-chat-status .fc-prev-row b { font-weight: 600; opacity: 0.8; }
+  .fast-chat-status .fc-prev-row b.ok { color: var(--green); opacity: 1; }
+  .fast-chat-test-result { font-family: var(--font-mono); font-size: 10px; text-transform: none;
+    line-height: 1.4; opacity: 0.9; }
+  .fast-chat-test-result.ok { color: var(--green); }
+  .fast-chat-test-result.warn { color: var(--amber); }
   .model-thinking-tokens {
     display: flex;
     align-items: center;
@@ -13668,6 +14615,12 @@ ${this._renderExcludedEntities(d)}
   .appliance-row input:focus, .appliance-row select:focus {
     outline: none; border-color: var(--cyan);
   }
+  /* Native dropdown options render in a system popup, not on the panel surface —
+     a solid colour pair so the type/entity lists aren't light-on-white on engines
+     that don't honour color-scheme for the option list (#716). Solid hex, not a
+     translucent token: a translucent background composites over the popup's white
+     and washes out again. */
+  .appliance-row select option { background: #0d1b2a; color: var(--text); }
   .appliance-learned {
     font-family: var(--font-mono); font-size: 8px; color: var(--cyan);
     opacity: 0.75; letter-spacing: 0.05em;
@@ -14193,6 +15146,9 @@ ${this._renderExcludedEntities(d)}
   /* MOBILE */
   @media (max-width: 900px) {
     .menu-btn { display: flex; }
+    /* the search box wraps to the left edge here; a right-aligned dropdown
+       would hang off the left side of the screen */
+    .gsearch-results { right: auto; left: 0; }
     .app { padding: 12px; gap: 12px; }
     .grid { grid-template-columns: 1fr; }
     .masthead {
@@ -14229,6 +15185,17 @@ ${this._renderExcludedEntities(d)}
   .camchip:hover { border-color: var(--line-hot); color: var(--cyan); }
   .camchip.on { color: var(--cyan); border-color: var(--line-hot); background: rgba(0,242,254,0.08); }
   .camchip.evt { color: var(--red); border-color: rgba(255,77,109,0.5); background: rgba(255,77,109,0.08); }
+  /* HD/SD stream selector (9.221.0): a compact quality-chip row under the
+     camera picker. Empty (one/no stream) ⇒ collapsed, no stray gap. */
+  .cam-quality { display: flex; gap: 5px; flex-wrap: wrap; }
+  .cam-quality:not(:empty) { margin-bottom: 10px; }
+  .qualchip {
+    font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.08em; color: var(--text-dim);
+    border: 1px solid var(--line); border-radius: 3px; padding: 2px 8px; cursor: pointer;
+    transition: all 0.2s; white-space: nowrap;
+  }
+  .qualchip:hover { border-color: var(--line-hot); color: var(--cyan); }
+  .qualchip.on { color: var(--cyan); border-color: var(--line-hot); background: rgba(0,242,254,0.08); }
   .cam-feed {
     position: relative; width: 100%; min-height: 220px; overflow: hidden;
     border: 1px solid var(--line); background: #05090f; border-radius: 4px;
@@ -14442,6 +15409,14 @@ ${this._renderExcludedEntities(d)}
 
     /* residence 3D scene shorter so the model + its controls fit one phone screen */
     .floorplan-wrap, .res-wrap-big { min-height: 340px; }
+
+    /* Logs: a fixed tag column leaves too little for the message on a phone, so
+       stack — timestamp + tag on one line, the full-width message below. The tag
+       column becomes 1fr here, so even long tags (e.g. WORKING_MEMORY) show in
+       full without clipping or overlap. */
+    .log-entry { grid-template-columns: 56px 1fr; gap: 4px 8px; }
+    .log-msg { grid-column: 1 / -1; }
+
   .mode-auto-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin: 8px 0 10px; }
   .mode-auto-label { font-size: 10px; line-height: 1.4; color: var(--text-dim); letter-spacing: 0.02em; }
   .mode-bindings { margin-top: 10px; padding-top: 10px; border-top: 1px solid var(--line); }
@@ -14453,6 +15428,21 @@ ${this._renderExcludedEntities(d)}
   .area-chips { display: flex; flex-wrap: wrap; gap: 4px; flex: 1; }
   .area-chip { font-family: var(--font-mono); font-size: 9px; padding: 3px 8px; background: rgba(0,242,254,0.05); border: 1px solid var(--cyan-dim); color: var(--text-dim); border-radius: 4px; cursor: pointer; }
   .area-chip.on { color: var(--cyan); border-color: var(--cyan); background: rgba(0,242,254,0.16); }
+  /* Config pickers (9.244.0): entity/enum/map controls in the Settings tabs. */
+  .jx-map, .jx-streams, .jx-emulti, .jx-enum { width: 100%; }
+  .jx-map-rows, .jx-streams-rows { display: flex; flex-direction: column; gap: 6px; margin-bottom: 8px; }
+  .jx-map-row { display: flex; align-items: center; gap: 6px; }
+  .jx-map-row .jx-mk, .jx-map-row .jx-mv { flex: 1; min-width: 0; }
+  .jx-arrow { color: var(--text-dim); font-family: var(--font-mono); font-size: 11px; flex: 0 0 auto; }
+  .jx-mdel, .jx-cam-del, .jx-stream-del { flex: 0 0 auto; }
+  .jx-map-empty { padding: 2px 0; }
+  .jx-stream-cam { border: 1px solid var(--cyan-dim); border-radius: 6px; padding: 8px; display: flex; flex-direction: column; gap: 6px; }
+  .jx-stream-head { display: flex; align-items: center; gap: 6px; }
+  .jx-stream-head .jx-stream-key { flex: 1; min-width: 0; }
+  .jx-stream-subs { display: flex; flex-direction: column; gap: 5px; padding-left: 10px; }
+  .jx-stream-sub { display: flex; align-items: center; gap: 6px; }
+  .jx-stream-sub .jx-stream-label { flex: 0 0 90px; min-width: 0; }
+  .jx-stream-sub .jx-stream-src { flex: 1; min-width: 0; }
   .view-presets { display: flex; align-items: center; gap: 4px; margin: 0 0 8px; flex-wrap: wrap; }
   .view-btn { font-family: var(--font-mono); font-size: 9px; letter-spacing: 0.08em; padding: 3px 9px; background: rgba(0,242,254,0.06); border: 1px solid var(--cyan-dim); color: var(--text-dim); border-radius: 4px; cursor: pointer; }
   .zoom-btn { font-family: var(--font-mono); font-size: 10px; padding: 2px 8px; background: rgba(0,242,254,0.06); border: 1px solid var(--cyan-dim); color: var(--text-dim); border-radius: 4px; cursor: pointer; }

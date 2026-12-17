@@ -254,7 +254,9 @@ async def _trigger_briefing(
         return
 
     _STATE.last_briefing_time = now
-    honorific = config.get("honorific", "sir")
+    # #597: per-person, presence-aware form of address (global fallback unchanged).
+    from . import honorific as _honor
+    honorific = _honor.resolve(hass, base=config.get("honorific", "sir"))
 
     # Gather camera snapshot summary
     snap_summary = get_snapshot_summary(hours=4)
@@ -290,7 +292,7 @@ async def _trigger_briefing(
 
         # Gather context
         context_lines = [f"It is {datetime.now().strftime('%A %B %-d, %-I:%M %p')}."]
-        weather = _gather_weather(hass)
+        weather = await _gather_weather(hass)
         if weather:
             context_lines.append(f"Weather: {weather}.")
         open_things = _gather_open_things(hass)

@@ -8,12 +8,95 @@ the conversation agent's context.
 from __future__ import annotations
 
 import logging
+import time
 from collections import deque
 from typing import Optional
 
 from homeassistant.core import HomeAssistant
 
 _LOGGER = logging.getLogger(__name__)
+
+# ── Spoken-from-room signal (voice-ID the speaker → whereabouts) ──────────────
+# When an identified person speaks to a satellite, the satellite's HA area is a
+# strong, fresh location fix for THAT person: they are in that room right now. The
+# conversation path records it here (only when face/voice actually identified the
+# speaker — not presence alone) and per_person_locations consumes it as the
+# highest-priority whereabouts signal. Bounded, in-memory, best-effort.
+_SPEAKER_LOC: dict = {}            # person_lower -> {"person", "room", "ts"}
+_SPEAKER_LOC_WINDOW = 150.0        # seconds a spoken-from-room fix stays fresh
+_SPEAKER_LOC_MAX = 32             # cap the store
+
+
+def note_speaker_location(person: str, room: str) -> None:
+    """Record that an identified person just spoke from ``room`` (the satellite's
+    area). The strongest, freshest per-person location fix. Bounded; never raises."""
+    try:
+        name = (person or "").strip()
+        rm = (room or "").strip()
+        if not name or not rm:
+            return
+        _SPEAKER_LOC[name.lower()] = {"person": name, "room": rm, "ts": time.time()}
+        if len(_SPEAKER_LOC) > _SPEAKER_LOC_MAX:
+            oldest = min(_SPEAKER_LOC.items(), key=lambda kv: kv[1].get("ts", 0.0))
+            _SPEAKER_LOC.pop(oldest[0], None)
+    except Exception:   # pragma: no cover - defensive
+        pass
+
+
+def _recent_speaker_rooms() -> dict:
+    """``{person_lower: {"room", "age_s"}}`` for speakers who spoke within the fresh
+    window. Never raises."""
+    out: dict = {}
+    try:
+        now = time.time()
+        for key, v in list(_SPEAKER_LOC.items()):
+            age = now - float(v.get("ts", 0.0))
+            if age <= _SPEAKER_LOC_WINDOW and v.get("room"):
+                out[key] = {"room": v["room"], "age_s": int(age)}
+    except Exception:   # pragma: no cover - defensive
+        pass
+    return out
+
+
+# ── Room-change detection (anticipate arrivals/moves) ─────────────────────────
+# Tracks each identified person's last-known room so the proactive brain learns
+# MOVEMENT, not just a static snapshot: who just arrived in a room, or moved
+# between rooms. Fed into the observer's reasoning context (9.226.0). Only a KNOWN
+# room updates the tracker — a person whose room goes unknown keeps their last
+# placement, so re-appearing elsewhere later reads as a real move, not a reset.
+_LAST_ROOM: dict = {}            # person_lower -> {"room", "ts"}
+_ROOM_TXN_MAX = 32               # cap the tracker
+
+
+def room_transitions(loc: Optional[dict], store: Optional[dict] = None) -> list:
+    """Diff a :func:`per_person_locations` result against the last call and return
+    the per-person room CHANGES — ``[{"person", "from", "to"}]`` — updating the
+    tracker in place. ``to`` is always a known room; ``from`` is the previous known
+    room or ``None`` for a first placement ("arrived"). People with an unknown room
+    are left as-is (their last placement persists). ``store`` lets an independent
+    consumer (e.g. presence-follow) keep its OWN last-room snapshot, so two callers
+    don't race over one shared tracker. Bounded; never raises."""
+    st = _LAST_ROOM if store is None else store
+    out: list = []
+    try:
+        now = time.time()
+        for e in (loc or {}).get("people") or []:
+            name = (e.get("name") or "").strip()
+            room = e.get("room")
+            if not name or not room:
+                continue
+            key = name.lower()
+            prev = st.get(key)
+            prev_room = prev.get("room") if prev else None
+            if room != prev_room:
+                out.append({"person": name, "from": prev_room, "to": room})
+            st[key] = {"room": room, "ts": now}
+        if len(st) > _ROOM_TXN_MAX:
+            oldest = min(st.items(), key=lambda kv: kv[1].get("ts", 0.0))
+            st.pop(oldest[0], None)
+    except Exception:   # pragma: no cover - defensive
+        pass
+    return out
 
 # SHADOW (#237, Epistemic Fabric — Conflict): get_presence_summary() also
 # adjudicates each person's own backing device_trackers through kernel.conflict —
@@ -240,6 +323,23 @@ def _area_room_name(hass, area_id: Optional[str]) -> Optional[str]:
         return None
 
 
+def _is_outdoor_sensor(hass, entity_id: str, friendly_name: str = "") -> bool:
+    """True when a presence/occupancy sensor watches the OUTSIDE world — a yard,
+    porch, driveway, gate, or walkway. Such a sensor going "on" is a passing
+    car, a porch-light shadow, an animal, or wind; it is NOT a person inside the
+    house to be located. Treating it as an occupied "room" is what produced the
+    nervous ``"front yard occupied (unidentified)"`` status from ordinary
+    outdoor motion. The who's-where model is about indoor occupancy, so outdoor
+    zones are dropped here — the camera / intrusion path owns the outside world.
+    Reuses the integration-wide ``outdoor`` classifier (explicit config → HA
+    area → name keywords). Never raises; defaults to indoor on any error."""
+    try:
+        from . import outdoor
+        return outdoor.is_outdoor(hass, entity_id, friendly_name or None)
+    except Exception:
+        return False
+
+
 def get_presence_summary(hass: HomeAssistant) -> dict:
     """
     Return a summary of who's home and where.
@@ -315,6 +415,10 @@ def get_presence_summary(hass: HomeAssistant) -> dict:
         name = state.attributes.get("friendly_name", state.entity_id)
         if _nonperson(state.entity_id, name):
             continue  # #254: a car/animal/package detector is not a human being present
+        if _is_outdoor_sensor(hass, state.entity_id, name):
+            continue  # a yard/porch/driveway zone tripping on a car or porch light
+                      # is scenery, not a person inside to locate (stops the false
+                      # "front yard occupied (unidentified)" status)
 
         # Prefer the HA area the device is in; fall back to parsing the name.
         area_id = _entity_area(hass, state.entity_id)
@@ -402,7 +506,187 @@ def presence_context_string(hass: HomeAssistant) -> str:
                 extra.append(f"{round(lux)} lux")
             parts.append(f"{room} ({', '.join(extra)})" if extra else room)
         summary += f" Occupied areas: {', '.join(parts)}."
+    # Per-person whereabouts (ambient presence): who is in which room, fused from
+    # person.state + face recognition + mmWave occupancy. Additive and gated —
+    # empty (and so a no-op) unless there is identified/occupied location to add.
+    if _whereabouts_enabled():
+        try:
+            wa = whereabouts_clause(hass, summary=data)
+            if wa:
+                summary += " " + wa
+        except Exception:
+            pass
     return summary
+
+
+# ── Per-person whereabouts fusion (ambient presence) ──────────────────────────
+def _whereabouts_enabled() -> bool:
+    """Kill-switch for per-person whereabouts (default on). Set the
+    ``person_whereabouts`` config key false to drop the clause. Never raises."""
+    try:
+        from . import jarvis_config
+        v = jarvis_config.get("person_whereabouts", True)
+        if v is False or (isinstance(v, str)
+                          and v.strip().lower() in ("false", "0", "off", "no")):
+            return False
+    except Exception:
+        pass
+    return True
+
+
+def _is_resident(name: str) -> bool:
+    """Whether a recognized face name is a flagged household resident (vs a guest)
+    — the guard that keeps whereabouts inference from attributing a room to a
+    resident while a guest might be the one in it. Never raises."""
+    try:
+        from . import face_roster
+        return bool(face_roster.is_resident(name))
+    except Exception:
+        return False
+
+
+def per_person_locations(hass: HomeAssistant, summary: Optional[dict] = None) -> dict:
+    """Best-known ROOM per identified person, fused from HA ``person.state``, recent
+    face recognition (who → camera → room), and mmWave room occupancy.
+
+    Conservative by design: a face sighting pins the room; otherwise a room is
+    attributed to a person ONLY in the unambiguous sole-occupant case — exactly one
+    home resident unlocated, exactly one occupied room unclaimed, no guest face
+    seen, and that room not sensor-known to hold more than one person. Any occupied
+    room with no safe attribution stays *unidentified*. Never fabricates identity;
+    never raises.
+
+    Returns ``{"people": [{name, state, room|None, basis, age_s, role}],
+    "unidentified_rooms": [room, ...]}`` (``basis`` is ``"face"`` / ``"inferred"`` /
+    ``None``).
+    """
+    out: dict = {"people": [], "unidentified_rooms": []}
+    try:
+        data = summary if isinstance(summary, dict) else get_presence_summary(hass)
+    except Exception:
+        return out
+    people = data.get("people") or []
+    rooms = data.get("rooms") or {}
+    room_details = data.get("room_details") or {}
+
+    # Face sightings → freshest room per person; which rooms a face already claims;
+    # whether any non-resident (guest) is currently seen.
+    face_room: dict[str, dict] = {}   # name_lower -> {"room", "age_s"}
+    claimed_rooms: set = set()
+    guest_sighted = False
+    try:
+        from .recognition import who_is_where, last_seen_at
+        from .audio_routing import entity_area
+        for cam, nm in (who_is_where(hass) or {}).items():
+            if not nm:
+                continue
+            if not _is_resident(nm):
+                guest_sighted = True
+            room = _area_room_name(hass, entity_area(hass, cam))
+            if not room:
+                continue
+            age = None
+            try:
+                ls = last_seen_at(hass, cam)
+                if ls is not None:
+                    age = ls.get("age_seconds")
+            except Exception:
+                age = None
+            key = nm.strip().lower()
+            prev = face_room.get(key)
+            if prev is None or (isinstance(age, int) and
+                                (prev.get("age_s") is None or age < prev["age_s"])):
+                face_room[key] = {"room": room, "age_s": age}
+            claimed_rooms.add(room)
+    except Exception:
+        pass
+
+    # A person who just SPOKE from a room (voice/face-identified) is the strongest,
+    # freshest fix — it wins over a camera sighting.
+    speaker_rooms = _recent_speaker_rooms()
+
+    for p in people:
+        name = p.get("name") or ""
+        key = name.strip().lower()
+        entry = {"name": name, "state": p.get("state") or "", "room": None,
+                 "basis": None, "age_s": None, "role": "resident"}
+        sp = speaker_rooms.get(key)
+        fr = face_room.get(key)
+        if sp:
+            entry["room"] = sp["room"]
+            entry["basis"] = "spoke"
+            entry["age_s"] = sp.get("age_s")
+            claimed_rooms.add(sp["room"])
+        elif fr:
+            entry["room"] = fr["room"]
+            entry["basis"] = "face"
+            entry["age_s"] = fr.get("age_s")
+        out["people"].append(entry)
+
+    # Safe sole-occupant inference: one unlocated home resident + one unclaimed
+    # occupied room + no guest seen + that room is not multi-occupant.
+    unclaimed = [r for r in rooms.keys() if r not in claimed_rooms]
+    unlocated_home = [e for e in out["people"]
+                      if e["state"] == "home" and e["room"] is None]
+    if len(unlocated_home) == 1 and len(unclaimed) == 1 and not guest_sighted:
+        room = unclaimed[0]
+        occ = (room_details.get(room) or {}).get("occupants")
+        if occ in (None, 1):
+            unlocated_home[0]["room"] = room
+            unlocated_home[0]["basis"] = "inferred"
+            claimed_rooms.add(room)
+
+    out["unidentified_rooms"] = [r for r in rooms.keys() if r not in claimed_rooms]
+    return out
+
+
+def people_in_room(loc: dict, room: Optional[str]) -> list:
+    """Names of identified people that ``per_person_locations()`` placed in
+    ``room``. Empty when ``room`` is falsy or nobody is attributed there. Lets a
+    caller that already has the fused model (e.g. the proactive observer) ask
+    "who is in the room this event happened in?" without recomputing. Never
+    raises."""
+    if not room:
+        return []
+    try:
+        return [p["name"] for p in (loc.get("people") or [])
+                if p.get("name") and p.get("room") == room]
+    except Exception:
+        return []
+
+
+def whereabouts_clause(hass: HomeAssistant, summary: Optional[dict] = None,
+                       loc: Optional[dict] = None) -> str:
+    """Compact "who is where" clause for the presence context — identified people
+    by room (with freshness), plus occupied rooms that stay unidentified. ``''``
+    when there is nothing to add. ``loc`` may be a precomputed
+    ``per_person_locations()`` result to reuse (so a caller that already has one
+    does not recompute it); otherwise it is computed here. Never raises."""
+    try:
+        if loc is None:
+            loc = per_person_locations(hass, summary=summary)
+    except Exception:
+        return ""
+    bits: list[str] = []
+    for e in loc.get("people", []):
+        room = e.get("room")
+        if not room:
+            continue
+        tail = ""
+        if e.get("basis") in ("face", "spoke"):
+            age = e.get("age_s")
+            if isinstance(age, int):
+                tail = (" (just now)" if age < 60
+                        else f" ({age // 60}m ago)" if age < 3600
+                        else f" ({age // 3600}h ago)")
+        elif e.get("basis") == "inferred":
+            tail = " (inferred)"
+        bits.append(f"{e['name']} in the {room}{tail}")
+    for r in loc.get("unidentified_rooms", []):
+        bits.append(f"{r} occupied (unidentified)")
+    if not bits:
+        return ""
+    return "Who's where: " + "; ".join(bits) + "."
 
 
 def find_person(hass: HomeAssistant, name: str) -> Optional[dict]:

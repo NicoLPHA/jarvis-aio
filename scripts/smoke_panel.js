@@ -285,6 +285,11 @@ setTimeout(async () => {
   const checks = [
     // ── Command Center tab (default) ──
     ["stylesheet injected", html.includes("<style>") && html.includes("--cyan:") && html.includes("#00f2fe")],
+    // #716/#717: native <option> popups render light-on-white on the dark panel
+    // unless the surface declares its scheme. color-scheme on :host fixes the
+    // whole class (incl. faces dropdowns on desktop Firefox/Edge); the appliance
+    // option colour pair is the belt-and-suspenders for engines that ignore it.
+    ["dark color-scheme declared + appliance option contrast", html.includes("color-scheme: dark") && html.includes(".appliance-row select option")],
     ["dashboard grid present", !!sr.querySelector(".grid")],
     // #157: Quick Actions buttons carry explanatory tooltips; the Nap button in
     // particular must make clear it only mutes and does NOT touch blinds/covers.
@@ -352,6 +357,40 @@ setTimeout(async () => {
     ["activity feed renders all mock entries", sr.querySelectorAll("#activity-feed .evt").length === 3],
     ["activity feed rows carry category icons", sr.querySelectorAll("#activity-feed .evt .evt-icon").length === 3],
   ];
+
+  // ── #643: adding a goal must refresh the Goals card, not leave it stale ──
+  {
+    let _goalAdded = false;
+    const _goalCW = hass.callWS;
+    hass.callWS = async (m) => {
+      if (m.type === "jarvis/goal_action" && m.action === "create") { _goalAdded = true; return { ok: true }; }
+      if (m.type === "jarvis/get_panel_data") {
+        const base = await _goalCW(m);
+        if (!_goalAdded) return base;
+        return { ...base, goals: [...(base.goals || []), {
+          id: 3, title: "Trip packing", outcome: "Bags packed for the trip", status: "active",
+          steps_done: 0, steps_total: 3, steps: [], next_check_ts: "", deadline_ts: null,
+          last_result: "", updated_ts: "2026-07-14T09:00:00" }] };
+      }
+      return _goalCW(m);
+    };
+    const gInput = el.shadowRoot.querySelector(".goal-new-input");
+    const gBtn = el.shadowRoot.querySelector(".goal-new-btn");
+    gInput.value = "Bags packed for the trip";
+    gBtn.click();
+    await new Promise(r => setTimeout(r, 40));   // create → fetch → re-render
+    const goalsAfter = el.shadowRoot.querySelectorAll(".goal").length;
+    const reInput = el.shadowRoot.querySelector(".goal-new-input");
+    const reBtn = el.shadowRoot.querySelector(".goal-new-btn");
+    checks.push(
+      ["#643 adding a goal refreshes the card (new goal shown, not stale)", goalsAfter === 3],
+      ["#643 the new-goal input is re-enabled after add", !!reInput && reInput.disabled === false],
+      ["#643 the + ADD button is re-enabled after add", !!reBtn && reBtn.disabled === false],
+    );
+    hass.callWS = _goalCW;
+    _goalAdded = false;
+    await el._fetchAndRender();   // reset _liveData to the base fixture for later checks
+  }
 
   // ── activity feed search: narrow, count, empty state, live-patch respect ──
   el._activitySearch = "garage";
@@ -508,7 +547,11 @@ setTimeout(async () => {
     ["banner stats populated (sqft + bed/bath)", /\d/.test(r.querySelector("#res-sqft")?.textContent || "") && /\d/.test(r.querySelector("#res-bb")?.textContent || "")],
     ["sqft estimate sane (<= 5000)", (() => { const m = (r.querySelector("#res-sqft")?.textContent || "").replace(/[^\d]/g, ""); return m && Number(m) <= 5000; })()],
     ["style tag reflects template", /CAPE COD/.test(r.querySelector("#res-style-tag")?.textContent || "")],
-    ["3D residence is rotatable (drag wired)", r.querySelector("#house3d-scene")?._house3dWired === true]
+    ["3D residence is rotatable (drag wired)", r.querySelector("#house3d-scene")?._house3dWired === true],
+    ["#676 Residence overlay toggles present (Devices / Cameras)", /res-overlay-tog/.test(rhtml) && /data-overlay="devices"/.test(rhtml) && /data-overlay="cameras"/.test(rhtml)],
+    ["#676 device pins convert editor units → feet with live state", (() => { try { const sc = el._liveData.config.floor_plan_entities; el._liveData.config.floor_plan_entities = JSON.stringify({ "1f": [{ e: "light._ov", x: 50, y: 40 }] }); el._hass.states["light._ov"] = { state: "on", attributes: { friendly_name: "Ov Lamp" } }; const pins = el._house3dDevicePins("all"); el._liveData.config.floor_plan_entities = sc; delete el._hass.states["light._ov"]; return Array.isArray(pins) && pins.length === 1 && Math.abs(pins[0].x - 10) < 0.001 && Math.abs(pins[0].y - 8) < 0.001 && pins[0].val === "ON" && pins[0].floor === "1f"; } catch (e) { return false; } })()],
+    ["#676 camera cones ray-cast to feet point fans", (() => { try { const sc = el._liveData.config.floor_plan_cameras; el._liveData.config.floor_plan_cameras = JSON.stringify({ "1f": [{ x: 60, y: 40, angle: 270, fov: 90, range: 40 }] }); const cones = el._house3dCameraCones("all"); el._liveData.config.floor_plan_cameras = sc; return Array.isArray(cones) && cones.length === 1 && cones[0].pts.length >= 3 && cones[0].floor === "1f" && Math.abs(cones[0].pts[0][0] - 12) < 0.001; } catch (e) { return false; } })()],
+    ["#676 overlay draws iso-dev-pin + iso-cam-cone on the model ONLY when toggled on", (() => { try { const scE = el._liveData.config.floor_plan_entities, scC = el._liveData.config.floor_plan_cameras, sf = el._currentFloor, sd = el._house3dShowDevices, scm = el._house3dShowCameras; el._liveData.config.floor_plan_entities = JSON.stringify({ "1f": [{ e: "light._ov", x: 50, y: 40 }] }); el._liveData.config.floor_plan_cameras = JSON.stringify({ "1f": [{ x: 60, y: 40, angle: 270, fov: 90, range: 40 }] }); el._hass.states["light._ov"] = { state: "on", attributes: { friendly_name: "Ov Lamp" } }; el._currentFloor = "all"; el._house3dShowDevices = false; el._house3dShowCameras = false; el._renderHouse3d(); const off = el.shadowRoot.querySelector("#res-iso svg").innerHTML; el._house3dShowDevices = true; el._house3dShowCameras = true; el._renderHouse3d(); const on = el.shadowRoot.querySelector("#res-iso svg").innerHTML; el._liveData.config.floor_plan_entities = scE; el._liveData.config.floor_plan_cameras = scC; el._currentFloor = sf; el._house3dShowDevices = sd; el._house3dShowCameras = scm; delete el._hass.states["light._ov"]; el._renderHouse3d(); return !/iso-dev-pin/.test(off) && !/iso-cam-cone/.test(off) && /iso-dev-pin/.test(on) && /iso-cam-cone/.test(on); } catch (e) { return false; } })()]
   );
 
   // ── switch to 1st-floor isolation: model should draw labeled rooms ──
@@ -582,6 +625,36 @@ setTimeout(async () => {
     ["DIAG toggles closed on second tap", !el.shadowRoot.querySelector("#cam-feed .cam-diag")],
   );
 
+  // ── #650: no-Nest environment must NOT show a red "fix Google Nest SDM
+  //          credentials" warning — a neutral N/A instead ──
+  const _diagCW = hass.callWS;
+  hass.callWS = async (m) => {
+    if (m.type === "jarvis/camera_diagnostics") return {
+      summary: [{ entity_id: "camera.front", state: "idle", platform: "reolink" }],
+      platforms: { reolink: 3, synology_dsm: 1 },        // reporter's env: no Nest
+      probe: {
+        entity_id: "camera.front", state: "idle", platform: "reolink",
+        attrs: { frontend_stream_type: "hls" },
+        tiers: [["snapshot", "OK 896×512 (224ms)"]],
+        verdict: "OK — snapshot 896×512", elapsed_ms: 224,
+      },
+    };
+    return _diagCW(m);
+  };
+  el.shadowRoot.getElementById("cam-diag-btn")?.click();
+  await new Promise(r => setTimeout(r, 20));
+  const diag650Text = el.shadowRoot.querySelector("#cam-feed .cam-diag")?.textContent || "";
+  checks.push(
+    ["#650 no-Nest DIAG drops the false Google-Nest SDM-credentials warning",
+      !/SDM credentials/i.test(diag650Text) && !/isn.t delivering cameras/i.test(diag650Text)],
+    ["#650 no-Nest DIAG shows a neutral N/A note instead",
+      /no Nest cameras \(N\/A\)/.test(diag650Text)],
+    ["#650 DIAG still lists the real camera platforms",
+      /reolink×3/.test(diag650Text) && /synology_dsm×1/.test(diag650Text)],
+  );
+  el.shadowRoot.getElementById("cam-diag-btn")?.click();   // toggle off
+  hass.callWS = _diagCW;
+
   // ── camera_overrides: frames reroute to the restream twin ──
   el._liveData.config.camera_overrides = { "camera.front": "camera.back" };
   el._camMode = "stream"; delete el._camModeByEntity["camera.front"];
@@ -597,6 +670,43 @@ setTimeout(async () => {
   );
   delete el._liveData.config.camera_overrides;
   el._lastCamKey = ""; el._renderCameraFeed();   // restore for anything downstream
+
+  // ── camera_streams: live HD/SD quality selector (9.221.0) ──
+  el._liveData.config.camera_streams = { "camera.front": [
+    { label: "HD", src: "camera.front" },
+    { label: "SD", src: "camera.front_sub" },
+  ] };
+  el._camStreamPick = {};
+  el._activeCam = "camera.front";
+  el._lastCamKey = "";
+  el._renderCamQuality();
+  const qrow = el.shadowRoot.getElementById("cam-quality");
+  const hdActive = qrow && qrow.querySelector(".qualchip.on");
+  checks.push(
+    ["stream selector renders a chip per declared stream (2)",
+      !!qrow && qrow.querySelectorAll(".qualchip[data-src]").length === 2],
+    ["default source is the first (HD) stream", el._camSource("camera.front") === "camera.front"],
+    ["HD chip is active by default", !!hdActive && hdActive.getAttribute("data-src") === "camera.front"],
+  );
+  el._selectStream("camera.front", "camera.front_sub");
+  const sdImg = el.shadowRoot.querySelector("#cam-feed img");
+  checks.push(
+    ["selecting SD swaps _camSource to the sub-stream", el._camSource("camera.front") === "camera.front_sub"],
+    ["SD pick rewires the live stream URL to the sub-source",
+      /camera_proxy_stream\/camera\.front_sub/.test(sdImg?.src || "")],
+    ["quality row collapses for a camera with no declared streams", (() => {
+      el._activeCam = "camera.back"; el._renderCamQuality();
+      return (el.shadowRoot.getElementById("cam-quality").innerHTML || "") === "";
+    })()],
+    ["camera settings expose the HD/SD stream-source editor (picker rows)", (() => {
+      const h = el._renderCameraSettings(el._data());
+      return /class="jx-streams[^"]*" data-mkey="camera_streams"/.test(h)
+        && /jx-stream-key/.test(h) && /jx-stream-src/.test(h);
+    })()],
+  );
+  delete el._liveData.config.camera_streams;
+  el._camStreamPick = {}; el._activeCam = "camera.front";
+  el._lastCamKey = ""; el._renderCamQuality(); el._renderCameraFeed();   // restore
 
   // ── Settings tab: camera names + location designation (v6.50.0 home) ──
   el._currentTab = "settings";
@@ -1041,6 +1151,8 @@ setTimeout(async () => {
       !!el.shadowRoot.querySelector('[data-cfg-key="continued_conversation_enabled"]')],
     ["multi-satellite follow toggle present",
       !!el.shadowRoot.querySelector('[data-cfg-key="continued_conversation_multi_satellite"][data-cfg-val]')],
+    ["presence-follow interval is a user-settable number",
+      (() => { const n = el.shadowRoot.querySelector('input[type="number"][data-cfg-key="presence_follow_interval"]'); return !!n && n.min === "2" && n.max === "300"; })()],
     ["button-learning toggle present",
       !!el.shadowRoot.querySelector('[data-cfg-key="pattern_learn_buttons"][data-cfg-val]')],
     ["anticipation numeric config wired", !!el.shadowRoot.querySelector('[data-cfg-key="departure_lead_minutes"]')],
@@ -1560,6 +1672,23 @@ setTimeout(async () => {
     ["#324 residence renders with a center chimney without error", _render324ok && _iso324.length > 0],
   );
 
+  // #631: "Chimney: None" must not present a contradictory count — the Chimneys
+  // control is disabled (and shows 0), and the spec carries zero chimneys.
+  const _save631 = { side: _cfg324.chimney_side, cnt: _cfg324.chimney_count };
+  _cfg324.chimney_side = "none"; _cfg324.chimney_count = "3";   // old contradictory state
+  const _spec631 = el._houseSpec();
+  const _h631 = (() => { const prev = el._currentTab; el._currentTab = "settings"; const h = el._html(); el._currentTab = prev; return h; })();
+  let _render631ok = true;
+  try { el._currentTab = "residence"; el._render(); } catch (e) { _render631ok = false; }
+  _cfg324.chimney_side = _save631.side; _cfg324.chimney_count = _save631.cnt;
+  el._currentTab = "dashboard"; el._render();
+  const _chimRow631 = (_h631.match(/data-cfg-key="chimney_count"[^>]*>/) || [""])[0];
+  checks.push(
+    ["#631 no-chimney spec carries zero chimneys (not forced to 1)", _spec631.chimneyCount === 0],
+    ["#631 Chimneys control is disabled when side is None", /disabled/.test(_chimRow631)],
+    ["#631 residence still renders with no chimney, no error", _render631ok],
+  );
+
   // #324 pt2: interior windows + balcony/French doors attach to a room's wall,
   // not the four outer walls.
   let _op324 = "", _op324ok = true;
@@ -1591,6 +1720,57 @@ setTimeout(async () => {
       return !!m && /never|security|safety/i.test(m[1]);
     })()],
   );
+
+  // ── #704: a custom/local model id must survive a reload. _loadModelsFor's
+  // self-heal (swap a retired model for an available one) is right for cloud
+  // providers but must NOT fire for custom/Ollama/llama.cpp, whose /v1/models is
+  // incomplete — so a user-set model id absent from it is valid, not retired, and
+  // must never be silently overwritten.
+  {
+    const _cw704 = el._hass.callWS;
+    const _save704 = el._saveConfig;
+    const _toast704 = el._toast;
+    let saved = [];
+    el._saveConfig = async (k, v) => { saved.push([k, v]); };
+    el._toast = () => {};
+    // The endpoint reports a different model than the one the user configured.
+    el._hass.callWS = async (m) =>
+      (m && m.type === "jarvis/list_models") ? { models: ["server-loaded-model"] } : _cw704(m);
+    const mkSel = (cur) => {
+      const s = window.document.createElement("select");
+      s.setAttribute("data-cfg-key", "model");
+      s.setAttribute("data-current", cur);
+      return s;
+    };
+    // Custom/local: the configured id isn't in the reported list, but must be
+    // preserved (no _saveConfig) and stay selected.
+    const selCustom = mkSel("my-llamacpp-model");
+    await el._loadModelsFor("custom", selCustom);
+    const customOverwritten = saved.some(([k]) => k === "model");
+    // Cloud provider: a retired id SHOULD be healed to an available model.
+    saved = [];
+    const selGroq = mkSel("retired-groq-model");
+    await el._loadModelsFor("groq", selGroq);
+    const groqHealed = saved.some(([k, v]) => k === "model" && v === "server-loaded-model");
+    checks.push(
+      ["#704 custom model id preserved, not healed away",
+        !customOverwritten && /value="my-llamacpp-model" selected/.test(selCustom.innerHTML)],
+      ["#704 custom row still lists the endpoint's reported model too",
+        /value="server-loaded-model"/.test(selCustom.innerHTML)],
+      ["#704 cloud providers still self-heal a retired model", groqHealed],
+    );
+    el._hass.callWS = _cw704; el._saveConfig = _save704; el._toast = _toast704;
+  }
+
+  // ── #726: Fast Chat settings expose a status line + an opt-in test control,
+  // so an install can see whether the fast tier is actually active.
+  {
+    const fcHtml = el._fastChatRows({ fast_chat_enabled: true, fast_model: "gemma3n:e4b", fast_chat_max_complexity: 70 });
+    checks.push(
+      ["#726 Fast Chat status container renders", /data-fast-status/.test(fcHtml)],
+      ["#726 Fast Chat test button + result render", /data-fast-test[\s>]/.test(fcHtml) && fcHtml.includes("data-fast-test-result")],
+    );
+  }
 
   let ok = true;
   for (const [n, p] of checks) { console.log((p ? "  PASS  " : "  FAIL  ") + n); if (!p) ok = false; }

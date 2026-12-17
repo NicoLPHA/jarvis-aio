@@ -92,6 +92,16 @@ def _normalize(text: str) -> str:
     return text
 
 
+# An explicit button.* entity id anywhere in the command (#709). button entities
+# are momentary one-shot actuators that only the agent's press_button tool can
+# fire — the local fast-path has no press capability. Worse, the media patterns
+# are END-anchored, so `re.search("mute$", …)` matches the trailing "mute" of
+# `button.philips_tv_mute` and the fast-path would wrongly mute a media_player
+# ("Stummgeschaltet, …" on nothing). Detecting the id lets try_local defer the
+# whole command to the LLM/press_button instead of mis-handling it locally.
+_EXPLICIT_BUTTON_RE = re.compile(r"\bbutton\.[a-z0-9_]+")
+
+
 # ── Intent patterns ─────────────────────────────────────────────────────────
 
 _INTENT_PATTERNS = [
@@ -197,6 +207,25 @@ _BULK_PATTERNS = [
     (r"turn\s+on\s+(?:all\s+)?(?:the\s+)?fans?$",  "turn_on",  "fan", None),
     (r"turn\s+(?:off|out)\s+everything$", "turn_off", "all", None),
 ]
+
+# #675: domains an unqualified bulk command scopes to the caller's room (lock /
+# cover deliberately excluded — house-wide is the safer default for security).
+_BULK_ROOM_SCOPED = {"light", "switch", "fan"}
+_BULK_HOUSEWIDE_RE = re.compile(
+    r"\b(all|every|everywhere|everything|throughout|whole\s+house|"
+    r"entire\s+house|whole\s+home|house[-\s]?wide)\b")
+
+
+def _room_aware_commands_on() -> bool:
+    """Room-aware command resolution gate (default on) — the same toggle the
+    conversation guidance and the agent bulk scoping use."""
+    try:
+        from . import jarvis_config
+        v = jarvis_config.get("room_aware_commands", True)
+        return not (v is False or (isinstance(v, str)
+                    and v.strip().lower() in ("false", "0", "off", "no")))
+    except Exception:
+        return True
 
 # ── Contextual queries ──────────────────────────────────────────────────────
 
@@ -928,7 +957,7 @@ def _output_lang(hass, lang=None):
         return "en"
 
 
-async def try_local(hass, text, honorific="sir", force=False, lang=None):
+async def try_local(hass, text, honorific="sir", force=False, lang=None, device_id=None):
     """
     PRIMARY handler. Returns LocalResult if handled, None for LLM fallback.
 
@@ -950,6 +979,17 @@ async def try_local(hass, text, honorific="sir", force=False, lang=None):
     # output language exactly as before (output_language → ui_language → system).
     lang = _output_lang(hass, lang)
     normalized = _normalize(text)
+
+    # #709: a command that names a button.* entity goes straight to the agent's
+    # press_button tool — the local fast-path can't press a button, and its
+    # end-anchored media patterns would otherwise mis-match ids like
+    # `button.philips_tv_mute` and actuate a media_player instead. Defer even in
+    # force/offline mode: there is no correct local action for a button press.
+    if _EXPLICIT_BUTTON_RE.search(normalized):
+        _LOGGER.debug("Local: '%s' names a button.* entity — deferring to "
+                      "press_button (#709)", text[:60])
+        return None
+
     complexity = score_complexity(text)
 
     # High complexity → immediate LLM (skipped in force/offline mode)
@@ -973,6 +1013,22 @@ async def try_local(hass, text, honorific="sir", force=False, lang=None):
         if not match:
             continue
         area_name = match.group(1) if scope == "area" and match.lastindex else None
+        # #675: an unqualified room-scoped bulk command ("turn on the lights")
+        # from a satellite in a known room scopes to THAT room — unless the
+        # speaker said "all / every / the whole house". Security domains
+        # (lock / cover) are never scoped here. Gated by room_aware_commands.
+        if (area_name is None and device_id and domain in _BULK_ROOM_SCOPED
+                and not _BULK_HOUSEWIDE_RE.search(normalized)
+                and _room_aware_commands_on()):
+            try:
+                from . import music
+                _room = music.caller_area_name(hass, device_id=device_id)
+                if _room:
+                    area_name = _room
+                    _LOGGER.debug("Local bulk: scoped unqualified %s to caller "
+                                  "room %r (#675)", domain, _room)
+            except Exception:
+                pass
         if _needs_confirmation(hass, action, ""):
             _LOGGER.info("Local: bulk '%s' needs confirmation — deferring to agent", action)
             return None   # protected bulk → agent skips/confirms per device
@@ -1215,7 +1271,8 @@ async def try_local(hass, text, honorific="sir", force=False, lang=None):
     # Follow-up ("also turn off the kitchen")
     if _ctx_fresh() and re.search(r"^(?:also|and|now)\s+", normalized):
         stripped = re.sub(r"^(?:also|and|now)\s+", "", normalized)
-        result = await try_local(hass, stripped, honorific, force=force, lang=lang)
+        result = await try_local(hass, stripped, honorific, force=force, lang=lang,
+                                 device_id=device_id)
         if result and result.handled:
             return result
 

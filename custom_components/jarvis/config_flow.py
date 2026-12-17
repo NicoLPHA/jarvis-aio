@@ -31,6 +31,40 @@ from homeassistant.core import callback
 from homeassistant.helpers import selector
 
 from .paths import config_path
+
+
+# Text for the flows' "{note}" placeholder. HA translates the static strings
+# from translations/<lang>.json, but a placeholder is filled here in Python, so
+# it showed English on every other language (#334). Keyed by the base language
+# of the HA instance; anything missing falls back to English.
+_FLOW_NOTES: dict[str, dict[str, str]] = {
+    "en": {
+        "setup_configured": "Configured so far: {providers}. Add another provider, or choose Finish setup.",
+        "setup_none": "Pick a provider to add its API key (or URL for Ollama/Custom). "
+                      "At least one is required before you can finish setup.",
+        "finish": "Choose which configured provider runs the Main Agent. "
+                  "Everything else is configured later in the JARVIS panel → Settings.",
+        "llm_configured": "Configured: {providers}. Add or rotate another provider.",
+        "llm_none": "No provider configured yet. Pick one to add its API key (or URL for Ollama/Custom).",
+    },
+    "de": {
+        "setup_configured": "Bisher eingerichtet: {providers}. Füge einen weiteren Anbieter hinzu oder wähle „Einrichtung abschließen“.",
+        "setup_none": "Wähle einen Anbieter, um seinen API-Schlüssel (oder bei Ollama/Benutzerdefiniert die URL) einzutragen. "
+                      "Mindestens einer ist nötig, bevor du die Einrichtung abschließen kannst.",
+        "finish": "Wähle, welcher eingerichtete Anbieter den Hauptagenten betreibt. "
+                  "Alles Weitere stellst du später im JARVIS-Panel → Einstellungen ein.",
+        "llm_configured": "Eingerichtet: {providers}. Füge einen weiteren Anbieter hinzu oder ersetze einen Schlüssel.",
+        "llm_none": "Noch kein Anbieter eingerichtet. Wähle einen, um seinen API-Schlüssel (oder bei Ollama/Benutzerdefiniert die URL) einzutragen.",
+    },
+}
+
+
+def _flow_note(hass, key: str, **values: str) -> str:
+    """The note for *key* in the instance language (base tag, e.g. de-CH → de)."""
+    lang = str(getattr(getattr(hass, "config", None), "language", None) or "en").lower()
+    table = _FLOW_NOTES.get(lang.split("-")[0], _FLOW_NOTES["en"])
+    text = table.get(key) or _FLOW_NOTES["en"][key]
+    return text.format(**values) if values else text
 from .migrations import CURRENT_SCHEMA_VERSION
 from .const import (
     CONF_API_KEY,
@@ -196,11 +230,10 @@ class JarvisConfigFlow(ConfigFlow, domain=DOMAIN):
     async def async_step_provider_menu(self, user_input: dict[str, Any] | None = None) -> dict:
         """Landing menu — add a provider's key, or finish once at least one is set."""
         if self._provider_keys:
-            note = ("Configured so far: " + ", ".join(sorted(self._provider_keys)) +
-                    ". Add another provider, or choose Finish setup.")
+            note = _flow_note(self.hass, "setup_configured",
+                              providers=", ".join(sorted(self._provider_keys)))
         else:
-            note = ("Pick a provider to add its API key (or URL for Ollama/Custom). "
-                    "At least one is required before you can finish setup.")
+            note = _flow_note(self.hass, "setup_none")
         return self.async_show_menu(
             step_id="provider_menu",
             menu_options=list(_PROVIDER_STEPS) + ["finish"],
@@ -312,8 +345,7 @@ class JarvisConfigFlow(ConfigFlow, domain=DOMAIN):
             data_schema=schema,
             errors=errors,
             description_placeholders={
-                "note": "Choose which configured provider runs the Main Agent. "
-                        "Everything else is configured later in the JARVIS panel → Settings.",
+                "note": _flow_note(self.hass, "finish"),
             },
         )
 
@@ -502,7 +534,7 @@ class JarvisOptionsFlow(OptionsFlow):
         """Landing menu — jump to any section directly."""
         return self.async_show_menu(
             step_id="init",
-            menu_options=["llm", "core", "routing", "observer", "identity", "email", "agents"],
+            menu_options=["llm", "core", "routing", "observer", "identity", "email", "agents", "follow"],
         )
 
     async def async_step_agents(self, user_input: dict[str, Any] | None = None) -> dict:
@@ -542,13 +574,36 @@ class JarvisOptionsFlow(OptionsFlow):
                 selector.BooleanSelector(),
         })
 
+    async def async_step_follow(self, user_input: dict[str, Any] | None = None) -> dict:
+        """Follow-you — pick exactly which lights and speakers "the house follows
+        you" may use. Leave a field empty to let it use every light / speaker in
+        each room (the default). The chosen entity_ids are saved to
+        ``follow_lights`` / ``follow_speakers`` and presence-follow restricts its
+        light and media actions — including the leave-home all-off — to them."""
+        if user_input is not None:
+            # An emptied multi-select is dropped from user_input; default both to []
+            # so clearing a field restores "use every entity" instead of leaving the
+            # previous allowlist stuck.
+            user_input.setdefault("follow_lights", [])
+            user_input.setdefault("follow_speakers", [])
+            return await self._save_section(user_input)
+        schema = vol.Schema({
+            vol.Optional("follow_lights", description=self._sv("follow_lights", [])):
+                selector.EntitySelector(selector.EntitySelectorConfig(
+                    domain="light", multiple=True)),
+            vol.Optional("follow_speakers", description=self._sv("follow_speakers", [])):
+                selector.EntitySelector(selector.EntitySelectorConfig(
+                    domain="media_player", multiple=True)),
+        })
+        return self.async_show_form(step_id="follow", data_schema=schema)
+
     async def async_step_llm(self, user_input: dict[str, Any] | None = None) -> dict:
         """LLM — submenu for adding or rotating provider keys."""
         configured = [p for p in _PROVIDER_STEPS if await self._provider_configured(p)]
         if configured:
-            note = "Configured: " + ", ".join(configured) + ". Add or rotate another provider."
+            note = _flow_note(self.hass, "llm_configured", providers=", ".join(configured))
         else:
-            note = "No provider configured yet. Pick one to add its API key (or URL for Ollama/Custom)."
+            note = _flow_note(self.hass, "llm_none")
         return self.async_show_menu(
             step_id="llm",
             menu_options=list(_PROVIDER_STEPS) + ["back"],

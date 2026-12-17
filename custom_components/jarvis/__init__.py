@@ -9,6 +9,7 @@ import voluptuous as vol
 from homeassistant.config_entries import ConfigEntry
 from homeassistant.core import HomeAssistant, ServiceCall, callback
 from homeassistant.helpers import config_validation as cv
+from homeassistant.util import dt as dt_util
 from homeassistant.helpers.event import (
     async_call_later,
     async_track_time_change,
@@ -349,6 +350,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
 
     sched.add("agency-capture", 300, _agency_capture)
     await _agency_capture()   # seed an initial snapshot so a quick restart resumes
+
+    # ── Presence-follow (Deepen Ambient Presence #3 — "the house follows you") ──
+    # As a resident moves between rooms, SHADOW-log what it would take to move the
+    # media they were playing onto a speaker in the room they entered. Observe-only
+    # by default (continuity.PRESENCE_FOLLOW_ENFORCE is off); actuates only under
+    # that owner-gated flip. Best-effort — never affects authoritative paths.
+    # Tick at the floor (MIN_INTERVAL_S) and gate run() to the owner's configured
+    # presence_follow_interval, re-read live each tick. This both lights the room
+    # a resident enters sooner and runs the vacate sweep (which darkens the room
+    # they left once its sensors clear) sooner — the old 60s tick lagged arrival
+    # lighting by up to a minute. A panel change to presence_follow_interval does
+    # NOT reload the entry (runtime_config), so reading it here each tick is what
+    # lets "user set" take effect within a couple of seconds, no restart. The
+    # gated no-op path is a dict read + a clock compare; run() itself (state reads,
+    # best-effort, enforce-gated) only fires at the configured cadence.
+    from . import presence_follow as _pf_mod
+    _pf_tick = {"last": 0.0}
+
+    async def _presence_follow(now=None):
+        import time as _t
+        from . import presence_follow
+        elapsed = _t.monotonic() - _pf_tick["last"]
+        if elapsed < presence_follow.tick_interval():
+            return
+        _pf_tick["last"] = _t.monotonic()
+        await presence_follow.run(hass)
+
+    sched.add("presence-follow", _pf_mod.MIN_INTERVAL_S, _presence_follow)
 
     # ── Durable token-telemetry store (MCU Tranche 1 — token cost accounting) ──
     # The session usage ring (llm_provider) resets on restart, so measured LLM
@@ -793,7 +822,20 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             if not text:
                 return
             tts = _get_tts(hass, entry, context="greeting")
+            # Deepen ambient presence (9.225.0 — "speak to where you are"): greet
+            # the arriver on the speakers in the room the whereabouts model places
+            # them in, instead of house-wide. Falls back to the usual broadcast
+            # target when their room is unknown or the owner opted out. Same text,
+            # same seam — this only chooses which existing speakers to use.
             spk = _get_speakers(hass, entry)
+            if jarvis_config.get("greeting_follow_presence", True):
+                try:
+                    from . import audio_routing as _ar
+                    _room_spk = _ar.speakers_for_person(hass, name)
+                    if _room_spk:
+                        spk = _room_spk
+                except Exception:
+                    pass
             from .tts_helper import async_announce
             await async_announce(hass, text, tts, spk, context="greeting")
             try:
@@ -1081,21 +1123,34 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
             # previously debug-level, which hid a NameError entirely.
             _LOGGER.warning("JARVIS %s briefing failed: %s", kind, exc)
 
-    async def _morning_briefing(_now) -> None:
+    async def _morning_briefing(_now=None) -> None:
         await _run_briefing("morning")
 
-    async def _evening_briefing(_now) -> None:
+    async def _evening_briefing(_now=None) -> None:
         await _run_briefing("evening")
 
+    _BRIEFING_RUNNERS = {"morning": _morning_briefing, "evening": _evening_briefing}
+
+    async def _briefing_tick(now) -> None:
+        # Once a minute, on the wall clock: read the times from the live config
+        # and run whatever is due. Registering fixed hour/minute triggers at
+        # setup (as before) meant a time changed in the panel only applied after
+        # a restart, and couldn't differ between weekdays and weekends (#124).
+        try:
+            from .briefing_schedule import due_briefings
+            local = dt_util.as_local(now)
+            for kind in due_briefings(local.hour, local.minute, local.weekday(), _brief_cfg):
+                hass.async_create_task(_BRIEFING_RUNNERS[kind]())
+        except Exception as exc:
+            _LOGGER.warning("JARVIS: briefing schedule check failed: %s", exc)
+
     try:
+        camera_unsubs.append(async_track_time_change(hass, _briefing_tick, second=0))
         mh, mm = _parse_hhmm(_brief_cfg("briefing_morning_time", "07:30"), 7, 30)
         eh, em = _parse_hhmm(_brief_cfg("briefing_evening_time", "19:30"), 19, 30)
-        camera_unsubs.append(async_track_time_change(
-            hass, _morning_briefing, hour=mh, minute=mm, second=0))
-        camera_unsubs.append(async_track_time_change(
-            hass, _evening_briefing, hour=eh, minute=em, second=0))
-        _LOGGER.info("JARVIS: briefings scheduled (morning %02d:%02d, evening %02d:%02d)",
-                     mh, mm, eh, em)
+        _LOGGER.info("JARVIS: briefings scheduled (morning %02d:%02d, evening %02d:%02d%s; "
+                     "checked each minute, changes apply live)", mh, mm, eh, em,
+                     ", own weekend times" if _brief_cfg("briefing_weekend_separate", False) else "")
     except Exception as exc:
         _LOGGER.debug("JARVIS: briefing scheduler registration failed: %s", exc)
 

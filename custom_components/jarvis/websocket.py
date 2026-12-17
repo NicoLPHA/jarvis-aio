@@ -69,6 +69,8 @@ def async_register(hass: HomeAssistant) -> None:
         websocket_api.async_register_command(hass, ws_run_analysis)
         websocket_api.async_register_command(hass, ws_get_calibration)
         websocket_api.async_register_command(hass, ws_list_models)
+        websocket_api.async_register_command(hass, ws_fast_chat_status)
+        websocket_api.async_register_command(hass, ws_fast_chat_test)
         websocket_api.async_register_command(hass, ws_suggestion_action)
         websocket_api.async_register_command(hass, ws_compose_automation)
         websocket_api.async_register_command(hass, ws_goal_action)
@@ -97,6 +99,10 @@ def async_register(hass: HomeAssistant) -> None:
         websocket_api.async_register_command(hass, ws_biometrics)
         websocket_api.async_register_command(hass, ws_get_enforcement)
         websocket_api.async_register_command(hass, ws_set_enforcement)
+        websocket_api.async_register_command(hass, ws_get_shadow_evidence)
+        websocket_api.async_register_command(hass, ws_step_up_authenticate)
+        websocket_api.async_register_command(hass, ws_step_up_status)
+        websocket_api.async_register_command(hass, ws_step_up_set_pin)
         websocket_api.async_register_command(hass, ws_floorplan_sources)
         websocket_api.async_register_command(hass, ws_import_floorplan)
         websocket_api.async_register_command(hass, ws_segment_floorplan_rooms)
@@ -496,6 +502,42 @@ def _get_camera_names() -> dict:
         return {}
 
 
+def _get_camera_streams() -> dict:
+    """The camera_streams runtime map (entity_id → ordered list of selectable
+    frame sources), for the panel's live HD/SD stream selector (9.221.0). Each
+    entry is ``{"label": str, "src": str}`` where ``src`` is the camera entity
+    whose frames back that quality (e.g. an HD camera.front and an SD
+    camera.front_sub). The panel defaults to the first entry (HD) and lets the
+    viewer switch live; JARVIS's own vision keeps using the camera / its
+    camera_overrides source, so this is a pure viewer-side preference.
+
+    Sanitized to str label/src with blanks and malformed entries dropped, and a
+    missing label falls back to the source's entity tail. Never raises."""
+    try:
+        from . import jarvis_config
+        raw = jarvis_config.get("camera_streams", {}) or {}
+        if not isinstance(raw, dict):
+            return {}
+        out: dict = {}
+        for ent, streams in raw.items():
+            if not isinstance(streams, list):
+                continue
+            clean = []
+            for s in streams:
+                if not isinstance(s, dict):
+                    continue
+                src = str(s.get("src") or "").strip()
+                if not src:
+                    continue
+                label = str(s.get("label") or "").strip() or src.split(".")[-1]
+                clean.append({"label": label, "src": src})
+            if clean:
+                out[str(ent)] = clean
+        return out
+    except Exception:
+        return {}
+
+
 def _get_onboarding_state(hass: HomeAssistant, entry, current_notify: str) -> dict:
     """Compute the first-run onboarding checklist (v6.70.0). Reports which
     high-value setup steps are done so the panel can show a welcome card to new
@@ -681,6 +723,7 @@ async def ws_get_panel_data(
             memory_stats,
             camera_overrides,
             camera_names,
+            camera_streams,
         ) = await asyncio.gather(
             hass.async_add_executor_job(_get_announcements_today),
             hass.async_add_executor_job(_get_doorbell_training),
@@ -691,6 +734,7 @@ async def ws_get_panel_data(
             hass.async_add_executor_job(_get_memory_stats),
             hass.async_add_executor_job(_get_camera_overrides),
             hass.async_add_executor_job(_get_camera_names),
+            hass.async_add_executor_job(_get_camera_streams),
         )
         broadcast_group = _entry_opt(entry, CONF_BROADCAST_GROUP, "") or ""
         notify_service = _entry_opt(entry, CONF_NOTIFY_SERVICE, "") or ""
@@ -826,6 +870,10 @@ async def ws_get_panel_data(
                 # the panel no longer snaps a cleared honorific back to "sir"
                 # (#400 #8).
                 "honorific": _honorific_payload(_runtime_opt(hass, entry, "honorific", None)),
+                # #597: per-person, presence-aware form of address.
+                "honorific_by_person": _runtime_opt(hass, entry, "honorific_by_person", {}) or {},
+                "honorific_require_sole_occupant":
+                    bool(_runtime_opt(hass, entry, "honorific_require_sole_occupant", True)),
                 # ── Config-flow parity (9.19.0): current values for the panel's
                 # mirrored settings. Secrets (api keys, imap password) are never
                 # surfaced here. ──
@@ -833,6 +881,12 @@ async def ws_get_panel_data(
                 "observer_quiet_end": quiet_end,
                 "bedroom_areas": list(bedroom_areas or []),
                 "broadcast_group": broadcast_group,
+                # Follow-you entity allowlists (empty = every light/speaker in the
+                # room). Surfaced so the panel control reflects the owner's picks.
+                "follow_lights": list(_runtime_opt(hass, entry, "follow_lights", []) or []),
+                "follow_speakers": list(_runtime_opt(hass, entry, "follow_speakers", []) or []),
+                # How often presence-follow re-checks (seconds) — owner-tunable tick.
+                "presence_follow_interval": _runtime_opt(hass, entry, "presence_follow_interval", 3),
                 # ── Issue #400 settings ──
                 # (arrival_greeting_enabled is surfaced once, with its canonical
                 # opt-in default False, below — the earlier duplicate here that
@@ -959,6 +1013,7 @@ async def ws_get_panel_data(
                 "cameras": _get_cameras(hass),
                 "camera_overrides": camera_overrides,
                 "camera_names": camera_names,
+                "camera_streams": camera_streams,
                 "satellite_pairings": _get_runtime_json(hass, entry, "satellite_pairings", {}),
                 "announcement_speakers": _get_runtime_json(hass, entry, "announcement_speakers", []),
                 "floor_plan_rooms": _get_runtime_json(hass, entry, "floor_plan_rooms", {}),
@@ -1062,11 +1117,17 @@ async def ws_get_panel_data(
                 "go2rtc_base_url": str(_runtime_opt(hass, entry, "go2rtc_base_url", "") or ""),
                 "camera_backchannel_map": _get_runtime_json(hass, entry, "camera_backchannel_map", {}),
                 "camera_backchannel_groups": _get_runtime_json(hass, entry, "camera_backchannel_groups", {}),
+                "camera_listen_enabled": bool(_runtime_opt(hass, entry, "camera_listen_enabled", False)),
+                "camera_listen_source": _get_runtime_json(hass, entry, "camera_listen_source", {}),
+                "camera_listen_stt": str(_runtime_opt(hass, entry, "camera_listen_stt", "") or ""),
                 # Scheduled briefings (v6.78.0)
                 "briefing_morning_enabled": bool(_runtime_opt(hass, entry, "briefing_morning_enabled", False)),
                 "briefing_evening_enabled": bool(_runtime_opt(hass, entry, "briefing_evening_enabled", False)),
                 "briefing_morning_time": _runtime_opt(hass, entry, "briefing_morning_time", "07:30"),
                 "briefing_evening_time": _runtime_opt(hass, entry, "briefing_evening_time", "19:30"),
+                "briefing_weekend_separate": bool(_runtime_opt(hass, entry, "briefing_weekend_separate", False)),
+                "briefing_morning_time_weekend": str(_runtime_opt(hass, entry, "briefing_morning_time_weekend", "") or ""),
+                "briefing_evening_time_weekend": str(_runtime_opt(hass, entry, "briefing_evening_time_weekend", "") or ""),
                 "briefing_require_home": bool(_runtime_opt(hass, entry, "briefing_require_home", True)),
                 "briefing_include_weather": bool(_runtime_opt(hass, entry, "briefing_include_weather", True)),
                 "briefing_include_calendar": bool(_runtime_opt(hass, entry, "briefing_include_calendar", True)),
@@ -1734,6 +1795,9 @@ PANEL_WRITABLE_KEYS = {
     "briefing_evening_enabled",   # bool: deliver an evening briefing
     "briefing_morning_time",      # str "HH:MM"
     "briefing_evening_time",      # str "HH:MM"
+    "briefing_weekend_separate",  # bool: own times on Saturday/Sunday (#124)
+    "briefing_morning_time_weekend",  # str "HH:MM"; blank = weekday time
+    "briefing_evening_time_weekend",  # str "HH:MM"; blank = weekday time
     "briefing_require_home",      # bool: skip when nobody is home
     "briefing_include_weather",
     "briefing_include_calendar",
@@ -1813,7 +1877,12 @@ PANEL_WRITABLE_KEYS = {
     "observer_quiet_end",           # str "HH:MM": quiet-hours end
     "bedroom_areas",                # list[area_id]: rooms whose presence triggers sleep during quiet hours
     "broadcast_group",              # str: media_player entity used as the announcement broadcast group
+    "follow_lights",                # list[entity_id]: lights follow-you may control (empty = all in room)
+    "follow_speakers",              # list[entity_id]: speakers follow-you may use (empty = all in room)
+    "presence_follow_interval",     # int seconds: how often presence-follow re-checks (2–300, default 3)
     "honorific",                    # str: form of address (e.g. "sir")
+    "honorific_by_person",          # dict: person entity -> honorific (#597)
+    "honorific_require_sole_occupant",  # bool: only map a person when sole occupant (#597)
     "directive_preset",             # str: persona directive preset key
     "directive",                    # str: custom standing directive (overrides the preset when set)
     "use_hass_api",                 # bool: let JARVIS use Home Assistant's own LLM API tools
@@ -1856,6 +1925,10 @@ PANEL_WRITABLE_KEYS = {
     "go2rtc_base_url",              # str: go2rtc REST base URL (default http://127.0.0.1:1984)
     "camera_backchannel_map",       # dict: camera entity/name -> go2rtc stream name for the 2-way backchannel
     "camera_backchannel_groups",    # dict: camera entity/name -> NVR backchannel mutex group
+    "camera_listen_enabled",        # bool: master gate — JARVIS may listen to a camera's audio (ships off, #552)
+    "camera_listen_source",         # dict: camera entity/name -> explicit RTSP audio URL (override the native stream)
+    "camera_listen_stt",            # str: STT entity to transcribe camera audio (default: the voice delegate / any stt.*)
+    "camera_streams",               # dict: camera entity -> [{label, src}] selectable HD/SD streams (9.221.0 live quality selector)
 }
 
 # ── Debug log ring buffer ────────────────────────────────────────────────────
@@ -2367,6 +2440,136 @@ async def ws_get_enforcement(
         connection.send_error(msg["id"], "enforcement_failed", str(exc))
 
 
+@websocket_api.websocket_command({
+    vol.Required("type"): "jarvis/get_shadow_evidence",
+})
+@websocket_api.async_response
+async def ws_get_shadow_evidence(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Return the running governance shadows' accrued evidence for the panel's
+    Governance tab: the assertion-tier shadow tally (SECURITY actions backed below
+    authentication, by capability) and the presence-follow shadow tally ("the house
+    follows you" — media/light follows by person and room, plus enforce/shadow/
+    enabled state). Read-only diagnostics; it changes and flips nothing."""
+    def _collect() -> dict:
+        out: dict = {}
+        try:
+            from . import authority_bridge
+            out["assertion_tier"] = authority_bridge.parity_summary(hass).get(
+                "assertion_tier_shadow")
+        except Exception as exc:
+            out["assertion_tier_error"] = str(exc)[:200]
+        try:
+            from . import presence_follow
+            out["presence_follow"] = presence_follow.follow_summary(hass)
+        except Exception as exc:
+            out["presence_follow_error"] = str(exc)[:200]
+        return out
+    try:
+        evidence = await hass.async_add_executor_job(_collect)
+        connection.send_result(msg["id"], evidence)
+    except Exception as exc:
+        _LOGGER.warning("ws_get_shadow_evidence failed: %s", exc)
+        connection.send_error(msg["id"], "shadow_evidence_failed", str(exc))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "jarvis/step_up_authenticate",
+    vol.Required("person"): str,
+    vol.Required("pin"): str,
+})
+@websocket_api.async_response
+async def ws_step_up_authenticate(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Verify a step-up PIN for a resident and, on success, mark them authenticated
+    for a bounded window — the AUTHENTICATION tier of the assertion ladder. Returns
+    ``{ok, reason}`` (never the PIN). Shadow-only: this gates nothing yet; it only
+    makes the assertion-tier shadow show real AUTHENTICATION-tier actions."""
+    person = msg.get("person") or ""
+    pin = msg.get("pin") or ""
+    def _verify():
+        from . import step_up_auth
+        ok, reason = step_up_auth.verify_pin(hass, person, pin)
+        now = step_up_auth.authenticated_now(hass) if ok else {}
+        return ok, reason, now
+    try:
+        ok, reason, now = await hass.async_add_executor_job(_verify)
+        result: dict = {"ok": bool(ok), "reason": reason}
+        if ok:
+            result["authenticated"] = now
+        connection.send_result(msg["id"], result)
+    except Exception as exc:
+        _LOGGER.warning("ws_step_up_authenticate failed: %s", exc)
+        connection.send_error(msg["id"], "step_up_failed", str(exc))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "jarvis/step_up_status",
+})
+@websocket_api.async_response
+async def ws_step_up_status(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Step-up status for the panel: whether a PIN is configured, the proof TTL, and
+    who is currently authenticated (subject → seconds remaining). No PINs."""
+    def _status():
+        from . import step_up_auth
+        return step_up_auth.status(hass)
+    try:
+        connection.send_result(msg["id"], await hass.async_add_executor_job(_status))
+    except Exception as exc:
+        _LOGGER.warning("ws_step_up_status failed: %s", exc)
+        connection.send_error(msg["id"], "step_up_status_failed", str(exc))
+
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "jarvis/step_up_set_pin",
+    vol.Optional("person"): str,
+    vol.Required("pin"): str,
+})
+@websocket_api.async_response
+async def ws_step_up_set_pin(
+    hass: HomeAssistant,
+    connection: websocket_api.ActiveConnection,
+    msg: dict[str, Any],
+) -> None:
+    """Set (or clear, with an empty value) the step-up PIN — the household PIN by
+    default, or a per-person PIN when ``person`` is given. The value is persisted
+    but NEVER logged or echoed back (unlike the generic config setter). Returns the
+    step-up status so the panel can reflect 'configured'."""
+    person = (msg.get("person") or "").strip()
+    pin = msg.get("pin") or ""
+    def _save():
+        from . import jarvis_config, identity as _id, step_up_auth
+        if person:
+            pins = dict(jarvis_config.get("step_up_pins", {}) or {})
+            key = _id.normalize(person)
+            if pin:
+                pins[key] = str(pin)
+            else:
+                pins.pop(key, None)
+            jarvis_config.set_many({"step_up_pins": pins})
+        else:
+            jarvis_config.set_many({"step_up_pin": str(pin) if pin else ""})
+        return step_up_auth.status(hass)
+    try:
+        status = await hass.async_add_executor_job(_save)
+        _LOGGER.info("JARVIS panel: step-up PIN %s for %s",
+                     "set" if pin else "cleared", person or "household")
+        connection.send_result(msg["id"], {"ok": True, "status": status})
+    except Exception as exc:
+        _LOGGER.warning("ws_step_up_set_pin failed: %s", exc)
+        connection.send_error(msg["id"], "step_up_set_pin_failed", str(exc))
+
+
 @websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/set_enforcement",
@@ -2395,6 +2598,20 @@ async def ws_set_enforcement(
                 f"Unknown enforcement switch '{key}'")
             return
         _LOGGER.info("JARVIS panel: enforcement %s set to %s", key, enabled)
+        # If this switch mirrors a legacy config key (config_alias), sync the live
+        # runtime_config too, so a pre-existing panel control that reads that key via
+        # runtime_config reflects the change at once (set_switch persists it to
+        # jarvis_config; runtime_config is checked first on reads). Best-effort.
+        alias = entry.get("config_alias")
+        if alias:
+            try:
+                entry_obj = _get_entry(hass)
+                data = hass.data.get(DOMAIN, {}).get(
+                    entry_obj.entry_id, {}) if entry_obj is not None else None
+                if isinstance(data, dict):
+                    data.setdefault("runtime_config", {})[alias] = enabled
+            except Exception as exc:
+                _LOGGER.debug("enforcement alias runtime sync note: %s", exc)
         connection.send_result(msg["id"], {"switch": entry})
     except Exception as exc:
         _LOGGER.warning("ws_set_enforcement failed: %s", exc)
@@ -2701,6 +2918,100 @@ async def ws_list_models(hass: HomeAssistant, connection, msg) -> None:
                          "API key; see the Home Assistant logs for details",
             },
         )
+
+@websocket_api.websocket_command({
+    vol.Required("type"): "jarvis/fast_chat_status",
+})
+@websocket_api.async_response
+async def ws_fast_chat_status(hass: HomeAssistant, connection, msg) -> None:
+    """Read-only Fast Chat diagnostics for the panel (#726): whether the tier
+    will route a low-complexity turn, the resolved provider/model/threshold,
+    *why* it's inactive when it is, and a synthetic routing preview. No I/O and
+    no user conversation content — just config + the routing policy."""
+    entry = _get_entry(hass)
+    cfg = {
+        "fast_chat_enabled": _runtime_opt(hass, entry, "fast_chat_enabled", False),
+        "fast_model": _runtime_opt(hass, entry, "fast_model", ""),
+        "fast_provider": _runtime_opt(hass, entry, "fast_provider", ""),
+        "fast_chat_max_complexity": _runtime_opt(hass, entry, "fast_chat_max_complexity", 70),
+        "llm_provider": _runtime_opt(hass, entry, "llm_provider", ""),
+        "direct_reasoning": _runtime_opt(hass, entry, "direct_reasoning", False),
+    }
+    from . import fast_chat as _fc
+    connection.send_result(msg["id"], {
+        "status": _fc.fast_chat_status(cfg),
+        "preview": _fc.fast_chat_routing_preview(cfg),
+    })
+
+
+@websocket_api.require_admin
+@websocket_api.websocket_command({
+    vol.Required("type"): "jarvis/fast_chat_test",
+})
+@websocket_api.async_response
+async def ws_fast_chat_test(hass: HomeAssistant, connection, msg) -> None:
+    """Opt-in connectivity check for the configured fast model (#726): resolve
+    its provider + model, list the provider's available models, and report
+    whether the fast model is present and reachable.
+
+    Admin-only (GHSA-fx76-fcmp-phmq): it fetches a caller-influenced provider
+    endpoint, same as list_models. It NEVER downloads or pulls a model — it only
+    lists what's already there, so enabling the tier can be verified without a
+    silent model install."""
+    entry = _get_entry(hass)
+    from . import fast_chat as _fc
+    cfg = {
+        "fast_model": _runtime_opt(hass, entry, "fast_model", ""),
+        "fast_provider": _runtime_opt(hass, entry, "fast_provider", ""),
+        "llm_provider": _runtime_opt(hass, entry, "llm_provider", ""),
+    }
+    model = str(cfg.get("fast_model") or "").strip()
+    provider = _fc.resolve_fast_provider(cfg)
+    if not model:
+        connection.send_result(msg["id"], {
+            "ok": False, "provider": provider, "model": "",
+            "detail": "No fast model is set — choose a Fast Chat model first.",
+        })
+        return
+    from . import ha_secrets
+    api_key = await ha_secrets.async_get_provider_key(hass, provider)
+    from .const import PROVIDER_BASE_URL_FIELDS
+    endpoint_field = PROVIDER_BASE_URL_FIELDS.get(provider)
+    base_url = str(
+        ((_runtime_opt(hass, entry, endpoint_field, "")
+          or _runtime_opt(hass, entry, "llm_base_url", "")) if endpoint_field else "")
+        or ""
+    )
+    try:
+        models = await _fetch_models(hass, provider, api_key, base_url)
+    except Exception as exc:
+        # Generic message only (don't leak upstream reachability) — same policy
+        # as list_models (information-exposure half of GHSA-fx76-fcmp-phmq).
+        _LOGGER.info("fast_chat_test(%s) failed: %s", provider, exc)
+        connection.send_result(msg["id"], {
+            "ok": False, "provider": provider, "model": model,
+            "detail": ("Could not reach the provider to list its models — check "
+                       "the provider URL and API key; see the Home Assistant logs."),
+        })
+        return
+
+    def _match(m: str) -> bool:
+        m = (m or "").strip()
+        # Ollama tags are name:tag; accept an exact id or a bare-name match.
+        return m == model or m.split(":", 1)[0] == model.split(":", 1)[0]
+
+    present = any(_match(m) for m in models)
+    if present:
+        detail = f"\u2713 {model} is available on {provider} and ready to serve the fast tier."
+    else:
+        sample = ", ".join(sorted(models)[:8]) if models else "(the provider returned no models)"
+        detail = (f"{model} was not found on {provider}. Available: {sample}. "
+                  f"Pull it on the server (it is never downloaded automatically), "
+                  f"or pick one of the available models.")
+    connection.send_result(msg["id"], {
+        "ok": present, "provider": provider, "model": model, "detail": detail,
+    })
+
 
 def _get_memory_stats() -> dict:
     """Return memory system stats for the panel."""

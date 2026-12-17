@@ -54,6 +54,14 @@ class Switch:
     name: str
     explanation: str
     phase: str = ""
+    # Optional legacy jarvis_config key this flag is ALSO read from, for flags whose
+    # consumer reads ``module.attr OR jarvis_config[alias]`` (e.g. the autonomy rungs'
+    # `_*_enforce_on()` helpers). When set, the registry treats that key as the shared
+    # source of truth: live_value reflects the module attr OR the alias, set_switch
+    # writes the alias too (so a pre-existing panel control on the same key stays in
+    # sync), and current()/apply_overrides() source the override from it. None → the
+    # flag is controlled by module.attr alone, exactly as before.
+    config_alias: Optional[str] = None
 
     @property
     def config_key(self) -> str:
@@ -73,9 +81,114 @@ _REGISTRY: List[Switch] = [
         explanation=(
             "After a restart, resume from the cognitive snapshot — what JARVIS "
             "was thinking (intent, chosen plan, beliefs) — not just the goals it "
-            "had committed to. OFF (default): commitment-only continuity. Safe to "
-            "enable; today nothing announces the resume yet, so this is a no-op "
-            "until a resume-announce step is wired."),
+            "had committed to. OFF (default): commitment-only continuity. The boot "
+            "resume-announce seam is wired and speaks a natural spoken line; turn "
+            "it on with the separate 'cognitive_resume_announce' switch "
+            "(CONTINUITY_RESUME_ANNOUNCE). With announce off, enabling this is "
+            "silent — it only changes the resume line's source once spoken."),
+    ),
+    Switch(
+        key="cognitive_resume_announce", module="continuity",
+        attr="CONTINUITY_RESUME_ANNOUNCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="I-A.4",
+        name="Speak the boot resume aloud",
+        explanation=(
+            "At startup, SPEAK the continuity resume line through your "
+            "announcement speakers — JARVIS says, as a natural sentence, what it "
+            "was in the middle of before the restart — instead of only logging "
+            "it. OFF (default): silent, behaviour-identical to today. Pairs with "
+            "'continuity_resume', which decides whether that spoken line is "
+            "cognitive (what it was thinking) or commitment-only. Fail-safe: no "
+            "snapshot, no speakers, or any error simply says nothing."),
+    ),
+    Switch(
+        key="presence_follow", module="presence_follow",
+        attr="PRESENCE_FOLLOW_ENFORCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="AP-3",
+        name="The house follows you",
+        explanation=(
+            "As an identified resident moves between rooms, move the media they "
+            "were playing onto a speaker in the room they entered AND turn on that "
+            "room's lights if they're off. OFF (default): JARVIS only logs what it "
+            "WOULD do (shadow), actuating nothing. ON: it performs those steps "
+            "through the actuator seam (play_media / light.turn_on). Needs "
+            "`person_whereabouts`. Fail-safe: nothing playing, no target, or any "
+            "error simply does nothing."),
+    ),
+    Switch(
+        key="assertion_authentication", module="authority_bridge",
+        attr="ASSERTION_AUTHENTICATION_ENFORCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="Trust-2",
+        name="SECURITY needs step-up authentication",
+        explanation=(
+            "Require a deliberate step-up proof (a PIN — see the Step-up "
+            "authentication card) before a SECURITY action (unlock, disarm) by a "
+            "resident who is only passively recognised by face/voice. OFF (default): "
+            "observe-only — the assertion-tier shadow just logs which actions WOULD "
+            "be held. ON: such an action is held until that person authenticates. "
+            "Only ever tightens, only SECURITY capabilities, and only when a PIN is "
+            "actually configured for them — so it can never lock anyone out of a home "
+            "that never set one up. Pairs with `step_up_pin`."),
+    ),
+    Switch(
+        key="graduated_autonomy", module="cognitive_core",
+        attr="GRADUATED_AUTONOMY_ENFORCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="N",
+        name="Graduated autonomy — security never auto-acts",
+        explanation=(
+            "Let JARVIS carry out automations you've already approved enough times "
+            "WITHOUT asking each time, governed by the kernel's graduated-autonomy "
+            "ladder — where a SECURITY-class pattern (unlock, disarm, lockdown off) "
+            "NEVER auto-acts and always falls back to asking. OFF (default): the "
+            "legacy per-pattern grant decides. This is the same opt-in as the "
+            "autonomy toggle in the main settings — flipping either reflects here. "
+            "Fail-safe: any error leaves the legacy gate untouched."),
+        config_alias="autonomy_enforce",
+    ),
+    Switch(
+        key="contextual_autonomy", module="cognitive_core",
+        attr="CONTEXTUAL_AUTONOMY_ENFORCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="AC",
+        name="Contextual autonomy — tighten in restrictive contexts",
+        explanation=(
+            "On top of graduated autonomy, let a restrictive context (e.g. a "
+            "non-resident in the home) tighten an otherwise-autonomous convenience "
+            "action back to ask-first. OFF (default): context doesn't tighten. "
+            "Downward-only — it can only ever make JARVIS MORE cautious, never free "
+            "it, and never loosens the graduated-autonomy ceiling. Fail-safe."),
+        config_alias="contextual_autonomy_enforce",
+    ),
+    Switch(
+        key="autonomy_earned", module="cognitive_core",
+        attr="AUTONOMY_EARNED_ENFORCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="Earned",
+        name="Earned autonomy — trust is earned per capability",
+        explanation=(
+            "Require each capability to EARN the top autonomy rung from its verified "
+            "track record: a granted convenience pattern whose capability hasn't "
+            "proven itself (thin or mediocre outcomes) falls back to asking until it "
+            "does. OFF (default): the grant alone decides. Downward-only — it can only "
+            "WITHHOLD auto-action, never grant it; SECURITY is already withheld by the "
+            "graduated ceiling, so this bites unproven SENSITIVE actuation. Recovery "
+            "is automatic as clean outcomes accrue. Fail-safe."),
+        config_alias="autonomy_earned_enforce",
+    ),
+    Switch(
+        key="space_time", module="cognitive_core",
+        attr="SPACE_TIME_ENFORCE", default=False,
+        category=CATEGORY_CAPABILITY, phase="Q",
+        name="Spatial model owns breach-depth",
+        explanation=(
+            "Let the kernel's spatial model (areas, adjacency, floor plan) be the "
+            "authoritative source of the intrusion investigation's breach-depth map "
+            "— how far inward a motion is from the entry point — instead of the legacy "
+            "residence graph. OFF (default): the legacy map is used. ON: the kernel "
+            "map is used, but ONLY when it reproduces the legacy map exactly, so the "
+            "safety behaviour is unchanged; any divergence or error falls back to the "
+            "legacy map. It makes the kernel the authoritative producer without "
+            "changing what the intrusion logic does — the first live path to read the "
+            "space/time model. Fail-safe."),
+        config_alias="space_time_enforce",
     ),
     Switch(
         key="agency_orchestration", module="agent",
@@ -216,6 +329,21 @@ _REGISTRY: List[Switch] = [
             "Let the kernel own per-camera delivery presence. ON (default) is the "
             "current behaviour; OFF reverts to the legacy per-camera flag."),
     ),
+    Switch(
+        key="memory_requester_scope", module="memory",
+        attr="MEMORY_REQUESTER_SCOPE_ENFORCE", default=True,
+        category=CATEGORY_SAFETY, phase="Privacy-1",
+        name="Private memory recall",
+        explanation=(
+            "Scope transcript-memory recall to the person speaking: a resident's "
+            "query surfaces only their own past conversations plus shared/untagged "
+            "ones, never another identified resident's private transcripts. ON "
+            "(default) is the safe state. OFF reverts to household-wide recall, "
+            "where any speaker can retrieve anyone's stored conversation. Filters "
+            "RETRIEVAL only — nothing is ever deleted — and memories with no "
+            "resolved owner (legacy, or an unidentified speaker) stay shared, so "
+            "single-user and shared-household setups see no change."),
+    ),
 ]
 
 _BY_KEY = {s.key: s for s in _REGISTRY}
@@ -249,12 +377,17 @@ def _cfg_set(key: str, value) -> None:
 
 
 def live_value(sw: Switch) -> bool:
-    """The flag's current live value (the target module attribute), or its code
-    default if the module/attr can't be read. Never raises."""
+    """The flag's current live value, or its code default if the module/attr can't be
+    read. For a switch with a ``config_alias``, reflects the EFFECTIVE state the
+    consumer sees — the module attribute OR the legacy config key — so the panel never
+    shows OFF while the capability is on via the legacy key. Never raises."""
     mod = _resolve(sw.module)
-    if mod is None:
-        return bool(sw.default)
-    return bool(getattr(mod, sw.attr, sw.default))
+    base = bool(getattr(mod, sw.attr, sw.default)) if mod is not None else bool(sw.default)
+    if not base and sw.config_alias:
+        alias = _cfg_get(sw.config_alias, None)
+        if alias is not None:
+            return bool(alias)
+    return base
 
 
 def current() -> List[dict]:
@@ -263,6 +396,8 @@ def current() -> List[dict]:
     out: List[dict] = []
     for sw in _REGISTRY:
         override = _cfg_get(sw.config_key, None)
+        if override is None and sw.config_alias:
+            override = _cfg_get(sw.config_alias, None)   # the legacy key counts as an override
         out.append({
             "key": sw.key,
             "name": sw.name,
@@ -272,6 +407,7 @@ def current() -> List[dict]:
             "default": bool(sw.default),
             "enabled": live_value(sw),
             "overridden": override is not None,
+            "config_alias": sw.config_alias,
         })
     return out
 
@@ -288,6 +424,8 @@ def apply_overrides() -> int:
     for sw in _REGISTRY:
         try:
             override = _cfg_get(sw.config_key, None)
+            if override is None and sw.config_alias:
+                override = _cfg_get(sw.config_alias, None)
             if override is None:
                 continue
             mod = _resolve(sw.module)
@@ -315,6 +453,8 @@ def set_switch(key: str, enabled: bool) -> Optional[dict]:
         return None
     value = bool(enabled)
     _cfg_set(sw.config_key, value)
+    if sw.config_alias:
+        _cfg_set(sw.config_alias, value)    # keep the legacy key / its panel control in sync
     mod = _resolve(sw.module)
     if mod is not None:
         try:

@@ -62,6 +62,49 @@ one, set **`output_language`** to an ISO code (e.g. `de`) — or `auto` to follo
 HA. The panel UI language is **`ui_language`**. Spoken voice requests are always
 answered in the language you spoke.
 
+### …faster replies for simple chat (Fast Chat)?
+Fast Chat is an **optional** tier that sends simple conversational turns to a
+small, fast model, leaving the big Main Agent for genuinely complex ones. It is
+**off by default** and routes a turn only when **all** hold: it's enabled, a fast
+model is set, and the turn's complexity score is **below** the threshold.
+
+Panel → **AI Models → Fast Chat**:
+- **`fast_chat_enabled`** — turn the tier on.
+- **`fast_model`** (and optional **`fast_provider`**, blank = same provider as the
+  Main Agent — the usual case: two Ollama tags on one server) — the small model.
+  Routing stays inactive until this is set.
+- **`fast_chat_max_complexity`** (default `70`, 0–100) — turns scoring below this
+  use the fast model; at or above it the Main Agent handles them.
+
+The panel shows a live **status line** — **ACTIVE** / **BYPASSED** / **INACTIVE**
+— so you can tell whether a simple turn will actually take the fast lane, and
+*why not* when it won't (off, no model set, or **direct‑reasoning mode** on, which
+forces every turn to the Main Agent). A small **routing preview** shows which lane
+sample complexity scores take. The **Test fast model** button lists the provider's
+models and confirms your fast model is present and reachable — it never downloads
+a model. Existing defaults are unchanged unless you enable the tier.
+
+### …bound how long a reply can take (turn deadline)?
+A single provider call is capped by an HTTP timeout, but one JARVIS *turn* can
+span a provider retry, a Gemini incomplete‑response retry, and several tool
+iterations — which can stack into a long wait, especially on a slow cloud model.
+An **overall turn deadline** bounds the whole turn: once it's reached, JARVIS
+won't start another provider call, retry, or tool iteration (it never interrupts a
+call already in flight), and it answers honestly rather than making you wait.
+
+Two budgets (seconds; **`0` = unbounded**), set as config keys:
+- **`llm_turn_deadline_s`** (default `45`) — interactive **voice** turns.
+- **`llm_turn_deadline_longform_s`** (default `180`) — background work (scheduled
+  follow‑ups, delegated sub‑agents), which is allowed to take longer.
+
+Values are clamped to 5–900s; a blank or junk value uses the default. The defaults
+are generous — a normal multi‑tool turn is unaffected; the deadline only caps the
+pathological runaway. Where the time went on each recent turn (provider vs.
+incomplete‑retry vs. tool‑execution vs. total, with iteration/attempt counts and
+whether the deadline fired) is in **Download Diagnostics** under `turn_latency`,
+and a slow turn logs a `turn latency:` line — no prompts or entity IDs, just
+timings.
+
 ### …camera / vision checks?
 Cameras are read on demand ("look at the garage camera") and for auto event
 reviews. Key settings (panel → **AI Models → Vision**, and **Cameras**):
@@ -76,6 +119,27 @@ reviews. Key settings (panel → **AI Models → Vision**, and **Cameras**):
 - **`disabled_cameras`** — cameras JARVIS must never use.
 - **`package_detection`** — watch porch cameras for packages and mail.
 
+### …switch a camera between HD and SD in the live view?
+Many cameras publish more than one stream — a full‑resolution main feed and a
+lighter sub‑stream. Give a camera a **`camera_streams`** entry (panel →
+**Cameras → HD/SD stream sources**) and the live Camera Watch tile grows a small
+quality‑chip row so you can switch on the fly — handy on a slow phone connection.
+It's a JSON map of camera → ordered list of `{label, src}`, where `src` is the
+camera entity that backs that quality:
+```json
+{
+  "camera.front": [
+    {"label": "HD", "src": "camera.front"},
+    {"label": "SD", "src": "camera.front_sub"}
+  ]
+}
+```
+The **first entry is the default** (make it your HD/primary), your pick is
+remembered per browser, and the chips only appear when a camera lists two or
+more streams. This is purely a viewer preference — JARVIS's own vision keeps
+using the camera (or its `camera_overrides` source), so switching to SD never
+degrades what JARVIS sees.
+
 ### …who's‑speaking / face recognition?
 - **`identity_enabled`** — recognise who's home + recent camera face recognition.
   No special hardware.
@@ -88,6 +152,30 @@ reviews. Key settings (panel → **AI Models → Vision**, and **Cameras**):
 - Local in‑process speaker ID (**Voices** tab, "Identify speakers in‑process",
   key `voice_recognition_local`) needs a backend + ONNX model installed; leave it
   off if you haven't set that up. See [voice‑recognition.md](voice-recognition.md).
+- **`person_whereabouts`** (on by default) — fuse `person.state`, recent face
+  recognition, mmWave room occupancy, and **who just spoke from which room** into
+  *who is in which room*, surfaced in JARVIS's context so it can answer "where's
+  Dana?". When a turn is face/voice‑identified, the speaker is placed in the room
+  they spoke from (the satellite's area) — the freshest fix. Conservative: a face
+  sighting pins the room, a room is otherwise attributed only when one person is the
+  unambiguous sole occupant, and anything unclear stays "occupied (unidentified)" —
+  it never guesses a name onto an anonymous room. Set `false` to drop the clause.
+- **`greeting_follow_presence`** (on by default) — when the welcome‑home greeting
+  fires and `person_whereabouts` knows which room the arriver walked into, speak it
+  on *that room's* speakers instead of house‑wide. Falls back to your usual
+  broadcast target whenever their room isn't known. Set `false` to always greet
+  house‑wide. (Needs `person_whereabouts` on.)
+- **`presence_follow`** (shadow on by default) — "the house follows you": as an
+  identified resident moves between rooms, JARVIS considers moving the media they
+  were playing onto a speaker in the room they entered **and turning on that room's
+  lights if they're off**. It only **logs** what it would do until you turn on the
+  **"The house follows you"** switch in the panel Governance tab
+  (`PRESENCE_FOLLOW_ENFORCE`, ships OFF); with that on, it performs the move and the
+  light‑on through the actuator seam. Set `presence_follow` to `false` to disable
+  the shadow logging too. (Needs `person_whereabouts` on.) The Governance tab shows a
+  read‑only **shadow‑evidence** readout beside the switch — how often a follow would
+  have fired (media / lights, by person and room) — so you can judge it before
+  flipping; the same tally is in **Download Diagnostics** under `presence_follow`.
 
 ### …proactive awareness (Observer)?
 Turn on **`observer_enabled`** and set the three model tiers (**Classifier**,
@@ -139,6 +227,16 @@ This is deliberately gated:
 **`use_hass_api`** lets JARVIS use Home Assistant's own LLM tools to control
 devices. For sensitive actions, **`voice_confirm_enabled`** asks for spoken
 confirmation (`voice_confirm_mode`: native | gated | auto).
+
+**Room‑aware commands** (`room_aware_commands`, on by default): when you speak to
+a voice satellite and leave out the place — "turn on the lights", "is it warm in
+here", "play music" — JARVIS resolves it to *that satellite's room* (its Home
+Assistant area) instead of guessing or sweeping the whole house. If the room can't
+be determined (a chat/text turn, or a satellite with no area assigned) and the
+command would otherwise go house‑wide, JARVIS asks which room rather than acting
+on everything. Set `room_aware_commands: false` to go back to location‑agnostic
+resolution. (This is about *what a command targets*; `room_routing` is the separate
+setting for *which speaker replies*.)
 
 ---
 
@@ -198,6 +296,7 @@ Booleans are on/off toggles; defaults are JARVIS's out‑of‑the‑box behaviou
 | `departure_lead_minutes` | How far ahead to warn. |
 | `departure_origin_entity`, `departure_travel_sensor`, `departure_osrm_url` | Home location + travel‑time source. |
 | `arrival_greeting_enabled`, `arrival_min_away_minutes`, `arrival_greeting_start/end` | Welcome‑home greeting on arrival + its window. |
+| `greeting_follow_presence` | Greet the arriver on the speakers in the room they walked into (via `person_whereabouts`), not house‑wide; falls back to broadcast when their room is unknown. On by default. |
 | `arrival_push_enabled` | Also push the "heading home" anticipation alert to phones. |
 | `driving_mode_enabled`, `driving_car_sensor` | Route proactive alerts to the car (Android Auto) screen. |
 | `driving_notify_briefings/travel/security`, `driving_suppress_home_audio` | What routes to the car, and whether to mute home audio for it. |
@@ -235,6 +334,7 @@ Booleans are on/off toggles; defaults are JARVIS's out‑of‑the‑box behaviou
 | `camera_property_scope_only` | Auto reviews consider only on‑property activity. |
 | `vision_min_interval` | Min seconds between automatic analyses (token‑budget guard; `0` = off). |
 | `package_detection` | Watch porch cameras for packages/mail. |
+| `camera_streams` | JSON map camera → `[{label, src}]`; adds a live HD/SD quality switch to the camera tile (first entry = default; viewer‑side only). |
 | `visitor_learning` | Silent vision learning from person events. |
 | `opening_watch_enabled`, `opening_watch_interval_min` | Vision‑check sensor‑less doors/windows in camera sightlines (owner‑gated, off by default). |
 
@@ -304,6 +404,69 @@ anticipation, …) that can each be in *observe‑only* or *enforce*. The
 **Settings → Governance** panel lists every enforce switch with a plain‑language
 explanation, so you can turn any one off if you'd rather it only observe.
 Safety‑critical paths never auto‑act regardless.
+
+Below the switches, the tab also shows a read‑only **shadow‑evidence** readout — what
+the observe‑only guards have seen (the presence‑follow tally and the assertion‑tier
+tally) — and a **step‑up authentication** card.
+
+### Step‑up authentication
+
+Passive face/voice recognition answers *who, weakly* (the RECOGNITION tier); a
+SECURITY action (unlock, disarm) may one day warrant a *deliberate* proof — the
+**AUTHENTICATION** tier. A resident provides that proof by entering a **PIN** in the
+Governance tab; for a bounded window they then count as authenticated, which the
+assertion‑tier evidence readout reflects. **Shadow‑only today — it gates nothing yet;**
+it proves the mechanism and feeds the readout, ahead of a future owner‑gated
+"SECURITY requires authentication" rule.
+
+- **`step_up_pin`** — a household PIN any resident can use. Set it (write‑only) from
+  the Governance tab's step‑up card; it is never shown back or logged, and it is
+  redacted from diagnostics.
+- **`step_up_pins`** — optional per‑person PINs, a `{person: pin}` map (a person's own
+  PIN takes precedence over the household one). Settable per‑person from the same card.
+- **`step_up_ttl`** — how long a successful step‑up stays valid, in seconds
+  (default `300`). Also redaction‑safe.
+
+Repeated wrong PINs lock that person out briefly. PINs travel only over Home
+Assistant's already‑authenticated websocket and are never returned to the panel.
+
+Turning the **"SECURITY needs step‑up authentication"** switch on in the Governance tab
+(`ASSERTION_AUTHENTICATION_ENFORCE`, ships **OFF**) makes this bite: a SECURITY action
+(unlock, disarm) by a resident who is only passively recognised is then **held** until
+they step up. It only ever *tightens*, only for SECURITY capabilities, and only when a
+PIN is actually configured for that person — so it can never lock anyone out of a home
+that never set one up. Left OFF, the assertion‑tier shadow simply keeps logging which
+actions it *would* have held.
+
+### Autonomy rungs
+
+The kernel's graduated‑autonomy ladder lets JARVIS carry out automations you've
+already approved often enough *without* asking each time — always keeping SECURITY
+actions (unlock, disarm, lockdown off) ask‑first. Its three rungs are now owner
+opt‑ins in the Governance tab (all ship **OFF**, behaviour‑preserving). Each is a
+*safety‑directional* tightening — it can only make JARVIS **more** cautious:
+
+- **`autonomy_enforce`** — *Graduated autonomy*: enables kernel‑governed auto‑execute
+  with the hard SECURITY ceiling (security never auto‑acts). Same opt‑in as the
+  autonomy toggle in the main settings — the two stay in sync.
+- **`contextual_autonomy_enforce`** — *Contextual autonomy*: a restrictive context
+  (e.g. a non‑resident present) tightens an otherwise‑autonomous convenience action
+  back to ask‑first. Downward‑only; never loosens the ceiling.
+- **`autonomy_earned_enforce`** — *Earned autonomy*: each capability must earn the
+  top rung from its verified track record; an unproven one falls back to asking until
+  it does. Recovery is automatic as clean outcomes accrue.
+
+All three are fail‑safe (any error acts as today) and reversible at any time.
+
+### Spatial model (space/time)
+
+- **`space_time_enforce`** (Governance switch, ships **OFF**) — let the kernel's
+  spatial model (areas, adjacency, floor plan) be the authoritative source of the
+  intrusion investigation's **breach‑depth** map (how far inward a motion is from the
+  entry point), instead of the legacy residence graph. It only takes over when the
+  kernel map **exactly reproduces** the legacy one, so the safety behaviour is
+  unchanged; any divergence or error falls back to the legacy map. The first live path
+  to read the space/time model authoritatively; fail‑safe and reversible.
 
 ## 5. Secrets & privacy
 

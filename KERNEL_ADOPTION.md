@@ -76,7 +76,7 @@ SafetyManager, own a safety verdict stays behind its own per-flip go/no-go.
 | `agency` | ● enforce | `agent` |
 | `agency_state` | ◐ shadow | `continuity` |
 | `attention` | ◐ shadow | `output_gate` |
-| `authority` | ● enforce | `authority_bridge` |
+| `authority` | ● enforce | `authority_bridge`, `step_up_auth` |
 | `autonomy` | ● enforce | `actuation`, `cognitive_core` |
 | `beliefs` | ◐ shadow | `agent` |
 | `budget` | ● enforce | `actuation` |
@@ -101,7 +101,7 @@ SafetyManager, own a safety verdict stays behind its own per-flip go/no-go.
 | `loop_detect` | ● enforce | `actuation` |
 | `optimize` | ◑ parity | `decision_record` |
 | `outcome` | ● enforce | `actuation` |
-| `persistence` | · pure | — |
+| `persistence` | · pure | `decision_record`, `documents`, `embeddings`, `memory` |
 | `plan` | ◑ parity | `actuation`, `agent`, `goals` |
 | `priority` | · pure | — *(staged ahead)* |
 | `privacy` | ● enforce | `knowledge` |

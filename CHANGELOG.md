@@ -1,3 +1,1261 @@
+## [9.255.0] — Fix overlapping text in the Logs tab
+
+The Logs tab tag column had a fixed 70px width, but category tags are
+open-ended — the backend emits tags like `WORKING_MEMORY` that are far wider
+than that. A long tag spilled out of its column and rendered on top of the log
+message, so rows like `WORKING_MEMORY` were unreadable. This had been happening
+for a while across every log line with a long tag.
+
+- **Tag column widened and clipped, not overflowing.** The tag column now holds
+  the longest real tag (`WORKING_MEMORY`) on one line. Anything even longer is
+  clipped with an ellipsis instead of bleeding over the message, and the full tag
+  is still available on hover (title attribute). The fix is general — it covers
+  any long tag, not just this one.
+- **Phones stack the row.** On narrow screens the timestamp and tag sit on one
+  line with the full-width message below, so long tags show in full with no
+  clipping or overlap. Dark theme unchanged.
+## [9.254.0] — Bound how long a reply can take
+
+A per-request HTTP timeout bounds one provider call, but a single JARVIS turn can
+span a provider retry, a Gemini incomplete-response retry, and several tool
+iterations — which stacked into a long, unbounded-feeling wait on a slow cloud
+turn. There was no end-to-end cap, and no easy way to see where the time went
+(#725).
+
+- **An overall turn deadline** now sits above the provider layer in the agent
+  loop. Once it's reached, JARVIS won't start another provider call, retry, or
+  tool iteration — it never interrupts a call already in flight, and answers
+  honestly rather than leaving you waiting.
+- **Two budgets, both configurable** (seconds; `0` = unbounded): an interactive
+  **voice** deadline `llm_turn_deadline_s` (default 45) and a longer
+  **background/long-form** deadline `llm_turn_deadline_longform_s` (default 180)
+  for scheduled follow-ups and delegated sub-agents. Clamped 5–900s; the defaults
+  are generous, so a normal multi-tool turn is unaffected — only the runaway is
+  capped.
+- **The Gemini incomplete-response retry is now budget-aware** — it won't start a
+  second full round-trip once the turn's deadline has passed; with no deadline set
+  the behaviour is unchanged.
+- **Per-phase timings** (provider vs. incomplete-retry vs. tool-execution vs.
+  total wall-clock, with iteration/attempt counts and whether the deadline fired)
+  are recorded per turn, surfaced in **Download Diagnostics** under
+  `turn_latency`, and a slow turn logs one concise `turn latency:` line. No
+  prompts, entity IDs, or credentials — timings only.
+
+## [9.253.0] — Stop false package and "someone's in the yard" alerts
+
+JARVIS was announcing deliveries that weren't there, and flagging the front yard
+as occupied when a car passed or the porch light flicked on. Both came from
+treating a single ambiguous reading as fact. Now it takes a beat and checks
+before it speaks, and it stays silent when it can't actually tell.
+
+- **A verification beat before any delivery announcement.** When a package or
+  mail first appears, JARVIS now waits a moment and looks again; only two frames
+  that agree can announce. This confirmation now covers every path — the periodic
+  porch sweep, instant motion triggers, *and* doorbell presses (a keyword in the
+  doorbell description is no longer enough on its own to announce a delivery).
+- **Darkness and haze are reported as inconclusive, never guessed.** A frame too
+  dark, foggy, or washed-out to actually resolve a package can no longer trigger
+  a "delivered" announcement — nor a false "package removed" theft alert when a
+  porch simply goes dark at dusk. JARVIS holds its last confident verdict and
+  stays silent until it can see clearly again.
+- **All-clear is silence.** Nothing on the porch means no announcement, as before
+  — but now a mis-read dark frame doesn't break that.
+- **No more "front yard occupied (unidentified)" from passing traffic.** An
+  outdoor presence zone (yard, porch, driveway, gate) tripping on a car, a porch
+  light, or wind is scenery, not a person inside the house to identify, so it no
+  longer shows up as an occupied, unidentified room in JARVIS's awareness.
+- Entirely local and dependency-free; no configuration changes, no new switches.
+
+## [9.252.0] — See whether Fast Chat is actually on
+
+Fast Chat (the optional small-model tier for simple turns) only routes when it's
+enabled, a fast model is set, and the turn scores below the threshold — but
+nothing told you whether your install actually met all three, so a half-set
+config silently kept sending every turn to the Main Agent (#726).
+
+- **A status line in Settings → AI Models → Fast Chat** now shows **ACTIVE**,
+  **BYPASSED**, or **INACTIVE**, with a one-line reason when it isn't routing —
+  off, no fast model set, or direct-reasoning mode forcing every turn to the Main
+  Agent.
+- **A routing preview** shows which lane sample complexity scores take, including
+  that direct-reasoning turns always use the Main Agent.
+- **A "Test fast model" button** lists the fast provider's models and confirms
+  your fast model is present and reachable, with actionable feedback when the
+  endpoint is unreachable or the model isn't there. It never downloads a model.
+- Pure diagnostics — the tier stays opt-in and defaults are unchanged. New
+  read-only `jarvis/fast_chat_status` and admin-only `jarvis/fast_chat_test`
+  WebSocket commands back the panel; `docs/SETTINGS.md` documents the tier.
+
+## [9.251.0] — Set how fast the house follows you
+
+Presence-follow — lighting the room you walk into and darkening the one you
+leave — now has a tunable responsiveness, and a much faster default.
+
+- **The default tick is now 3 seconds, not 15.** The room keeps up with you
+  rather than catching up a beat later.
+- **You can set it yourself** under Settings, *Room-follow responsiveness
+  (sec)* — anywhere from 2 to 300 seconds. Lower is snappier but re-checks who's
+  where more often (a little more CPU); higher is lighter. The change applies
+  live, within a couple of seconds, with no restart or reload.
+
+Internally the scheduler ticks at the floor and re-reads your chosen interval
+each tick, so the setting takes effect immediately; a blank or out-of-range
+value falls back to the 3-second default.
+
+## [9.250.0] — Dropdown option lists are readable on the dark panel
+
+Native `<select>` option popups render as a system menu, not on the panel's own
+dark surface. The panel never told the browser it was a dark surface, so those
+popups came up in the light scheme — light text on a near-white menu, roughly
+invisible.
+
+- **The panel now declares `color-scheme: dark`.** Browsers render native form
+  controls — above all the option list of every dropdown — in dark mode, so the
+  lists are legible. This fixes the whole class at once, including the Faces-tab
+  dropdowns that were still unreadable in desktop Firefox and Edge (#717) and the
+  Appliances type/entity dropdowns (#716).
+- **Appliance option lists also get an explicit dark colour pair** as a
+  belt-and-suspenders for engines that don't honour `color-scheme` for the option
+  list (#716).
+
+No behaviour or config change — pure styling. Reload the JARVIS integration so
+the panel asset's content hash is recomputed, then refresh the page.
+## [9.249.0] — German fills in, and the panel speaks it everywhere
+
+The panel and options flow now have a complete German translation, and several
+i18n gaps that only showed up once German was filled in are fixed (#334).
+
+- **~1,000 German panel strings**, including strings no language file had a key
+  for yet (found by rendering every tab and settings section) plus backend-
+  provided texts (governance switch names, status words, suggestion headlines).
+  Informal "du" throughout.
+- **Sections that render after the main page get translated now.** Faces, mutes,
+  briefings and the settings sub-panels load their content later; a mutation
+  observer localizes those added nodes instead of only the first render.
+- **Numbers fused into a string no longer block translation.** Strings like
+  "Areas · 17 Registered" or "100% confident" are keyed as `{n}`/`{t}` templates
+  and filled in, so they translate without hard-coding the number.
+- **Global search finds sections by their translated label** and its results are
+  clickable again (a masthead stacking context used to paint over the dropdown).
+- **Config-flow `{note}` placeholders follow the instance language** (filled in
+  Python, so they were English on every other language before).
+- **Memory recall keeps non-English words whole.** The keyword tokenizer used an
+  ASCII class that cut umlaut/ß words apart ("Mülltag" → "lltag"); it now uses
+  Unicode tokens, German stopwords, and a prefix match so compounds and plain
+  inflection still recall ("Müll" finds "Mülltag").
+
+Contributed by @DuckY1987 (native German). Other language files now surface the
+newly-added keys as missing — that is the real gap they had all along, now
+visible in `i18n_coverage`.
+## [9.248.0] — Voice replies speak in the voice of the language you asked in
+
+A routed voice reply (satellite → paired speaker) was always spoken by the
+preferred pipeline's engine with the English `en_GB-jarvis-*` voice forced on
+top, so a German question answered in German was read out by the English Jarvis
+voice (#718).
+
+- **Non-English turns use their own pipeline's voice.** With the TTS engine on
+  Auto, a turn in another language now speaks through the TTS engine and voice of
+  the Assist pipeline for that language (one that uses JARVIS wins over one that
+  only shares the language). A pipeline that names no voice gets the engine's
+  default voice instead of the Jarvis voice.
+- **English is unchanged.** English turns, turns of unknown language, a TTS
+  engine pinned in Settings, or a language without a matching pipeline keep the
+  exact previous behaviour, including the Jarvis voice.
+- Proactive speech (briefings, observer, announcements) is not part of this
+  change; it has no request language to follow.
+
+Contributed by @DuckY1987.
+## [9.247.0] — Fail clearly on an Antigravity agent id, and time every Gemini call
+
+An Antigravity preview/agent identifier (e.g. `antigravity-preview-latest`)
+selects an *agent*, not a Gemini model, so the Google GenAI Interactions API
+rejected it when JARVIS sent it in the `model` field — a confusing runtime
+provider error (#724). JARVIS has no dedicated Antigravity adapter, so it now
+fails clearly instead.
+
+- **Antigravity agent ids are rejected with an actionable message.** The Gemini
+  provider refuses such an identifier at construction and on a per-call model
+  override, before any API call, telling you to pick a supported Gemini model
+  (or add a dedicated Antigravity adapter). Ordinary Gemini model ids are
+  unaffected and still go in the `model` field.
+- **The rejection reaches you instead of being masked.** `create_provider` lets
+  this configuration error propagate rather than silently falling back to Groq,
+  so a mis-set Gemini slot doesn't quietly become a different provider.
+- **Every Gemini call is timed.** The provider now records attempt count and
+  elapsed time per interaction (including retries) through the existing latency
+  logger, so a slow Gemini turn is diagnosable — provider, model, attempts, and
+  duration — without exposing prompts or credentials (#725, telemetry portion).
+- CI: the `validate` workflow is granted `contents: read` so Actions can check
+  out the source.
+
+Contributed by @crashoveride720.
+
+## [9.246.0] — Faster room lighting, lights that actually go off, and no more talking back to the TV
+
+Four field-reported annoyances, fixed together.
+
+- **The room lights up sooner when you walk in.** Follow-you ran on a 60-second
+  tick, so the lights it turns on as you enter a room could lag the move by up to
+  a minute. It now runs every 15 seconds, so the room lights (and the house
+  darkening behind you) keep up with you.
+- **The room you leave actually goes dark now.** Darkening the room you just left
+  was one-shot, fired at the instant of the move — but at that instant the room
+  almost always still reads occupied (mmWave/motion sensors hold "on" for a while
+  after the last motion), so the turn-off was missed nearly every time. JARVIS now
+  remembers the room you left and keeps checking, turning the lights off once its
+  sensors actually clear. Walking back in cancels it; a room that never clears is
+  dropped after a while. (Still gated by the same follow-you enforce switch — no
+  new toggle to flip.)
+- **JARVIS stops answering the TV.** In the field it was transcribing TV/movie
+  audio a satellite picked up ("Thank you for watching.", "Guys, guys, guys.") and
+  replying to it — because the ambient-speech gate only tightened when the TV was
+  reporting a literal "playing" state. The designated movie/TV player being **on**
+  now counts too (Samsung/LG TVs report "on" while showing content), so a TV on in
+  the next room tightens the gate house-wide and its chatter is dropped.
+- **Quiet hours are respected on voice turns.** During your configured quiet hours
+  the ambient-speech gate is now strict regardless of media detection, so stray
+  speech (someone asleep with the TV on) is no longer answered aloud and cast to a
+  speaker at night. A real command — anything with a command word, a question, a
+  device name, or "Jarvis" — still goes through at any hour.
+- **Continued-conversation mic reopen is cleaner.** The follow-up reopen now opens
+  the satellite mic with `preannounce: False` and no empty start message — the same
+  shape voice-confirm already uses reliably — so the mic just reopens for your
+  reply instead of chiming or stalling on some satellites.
+
+## [9.245.0] — A busy local model no longer knocks JARVIS offline
+
+When every role runs on one local Ollama server, a burst of background work —
+per-camera vision plus the classifier, reasoning and review tiers — can overrun
+Ollama's request queue, which answers `503 server busy — maximum pending
+requests exceeded`. Until now a 503 on a voice turn counted as a hard failure,
+and two in a row tripped JARVIS's connectivity breaker OPEN, dropping it into
+local-only mode where it refuses anything needing the LLM ("I'm offline at the
+moment, sir…"). So a *busy* model looked like an *unreachable* one.
+
+- **JARVIS now self-throttles its own Ollama calls.** A process-wide concurrency
+  gate caps how many requests JARVIS keeps in flight at once, so a camera-vision
+  fan-out can't overrun the server's queue in the first place. The ceiling is
+  generous (8) so it never throttles ordinary use — it only clips a runaway
+  fan-out — and is tunable with the `ollama_max_concurrency` config key (set it
+  to `0` for the old unlimited behaviour, or lower if your Ollama add-on has a
+  small queue). Cloud backends are untouched.
+- **A transient 503 is now ridden out, not treated as a failure.** A short
+  bounded backoff retries a "server busy" 503 a few times before giving up, so a
+  momentary queue spike no longer trips the breaker into local-only mode. A
+  genuine hard failure (bad auth, wrong model, connection refused) still surfaces
+  immediately.
+
+Both defences are Ollama-only and best-effort — any internal fault degrades to
+the previous behaviour. No user settings changed; if your replies were being
+refused during camera-heavy moments, they shouldn't be anymore.
+
+## [9.244.0] — The settings panel picks entities for you instead of asking you to type ids and JSON
+
+Every Settings field that took a raw entity id, a fixed choice, a comma list, or
+a hand-written JSON map is now a dropdown or a type-to-search picker. No more
+typing `tts.elevenlabs` from memory, pasting `{"camera.garage": "Garage_2"}`, or
+guessing which context strings are valid — the panel offers your actual entities
+and the real choices, and still stores exactly what it stored before, so existing
+configs load straight into the new controls and keep round-tripping both ways.
+
+- **Single-choice fields became dropdowns.** TTS engine and premium TTS engine
+  now list your installed `tts.*` engines (plus Auto / none); the camera listen
+  STT engine lists your `stt.*` engines. Form of address is a type-to-search box
+  with common honorifics as suggestions, still free-text for a custom name.
+- **List fields became multi-select pickers.** Voice-confirm entities and the
+  indoor / outdoor / presence-only entity lists are type-to-search with removable
+  chips; premium TTS contexts, outdoor areas and energy mode-bump are tap-to-
+  toggle chips of the real options.
+- **JSON maps became rows of pickers.** Per-person address (person → form of
+  address), satellite audio-out (satellite → speaker), satellite start action
+  (satellite → service), the camera backchannel stream map / groups / listen
+  source (camera → value), and appliance / biometric sensors (name → sensor) are
+  now add-a-row editors with the key and value chosen from dropdowns.
+- **HD/SD stream sources got a structured editor.** The camera → `[{label, src}]`
+  map is now a per-camera editor with add-a-quality rows (label + a source-camera
+  dropdown), replacing the raw JSON textarea.
+- **Storage is unchanged.** Single pickers still save a string, multi-selects
+  still save a list, and map editors still save an object — the same shapes the
+  old `csv` / `json` text fields produced, so nothing about your saved config
+  changes and the backend reads it identically.
+
+## [9.243.0] — Frigate and the LLM face matcher now confirm identity together
+
+JARVIS kept raising "unidentified person" alerts for a resident it sees all the
+time. Per-camera face recognition is incomplete by nature: Frigate keeps
+*detecting* a person whose back is to a camera, or who is caught in a dim frame,
+but can't always attach a face to that frame — so the camera narrated an
+"unidentified person" and, at the `important`/`urgent` alert level, announced a
+known resident as a stranger. The best-effort LLM vision matcher could usually
+name them, but it did nothing until it had "graduated" — a slow process that
+itself needs Frigate to keep naming the person, the very thing failing here.
+
+- **Frigate + LLM corroboration.** When Frigate detects a person on a camera but
+  can't name them, and the LLM matcher names a resident on that same camera, the
+  two independent signals now confirm identity *together* and steer the narration
+  off a false stranger call. The confidence floor tracks the household's own
+  `identity_min_confidence` setting.
+- **Local-first, unchanged offline.** Frigate still works entirely on its own:
+  Tier-1 recognition and every alert path are untouched when the LLM matcher is
+  off or unreachable. Corroboration only *adds* confidence, and only when
+  `llm_face_recognition` is enabled and the vision model answered.
+- **Guardrail intact.** Corroboration feeds narration/alerts only. It is never an
+  intrusion signal — `resident_present` still reads only the trusted backend
+  cache and never the LLM guess cache, so a guess (corroborated or not) can never
+  stand an intrusion alert down, and face recognition still grants no
+  authorization.
+- Chat ("can you see me?") and the camera reasoning step surface a corroborated
+  identity the same way, clearly tagged as a Frigate + LLM match.
+
+## [9.242.0] — Choose which lights and speakers follow-you may use
+
+Follow-you ("the house follows you") acted on *every* light and speaker in each
+room. This adds an opt-in allowlist so you can tell JARVIS exactly which lights
+and speakers it may touch — handy when a room has an accent lamp you want left
+alone, or a speaker you never want media to jump to.
+
+- **New "Follow-you" options section.** Settings → Devices & Services → JARVIS →
+  Configure → *Follow-you* now offers two multi-select dropdowns: the lights
+  follow-you may turn on/off, and the speakers it may move your media to. Leaving
+  a field empty keeps today's behavior (every light / speaker in the room), so
+  nothing changes until you pick.
+- **The whole follow behavior honors the picks.** The chosen entities scope all
+  four follow-you actions: lighting a room as you enter, moving your media with
+  you, darkening a room once you leave it, and turning the lights off when
+  everyone leaves home. A light or speaker you didn't pick is never actuated.
+- Saved as `follow_lights` / `follow_speakers`; clearing a field restores the
+  "use everything" default rather than leaving a stale list.
+
+## [9.241.0] — Friday now turns the lights off behind you, not just on ahead of you
+
+Presence-follow ("the house follows you") only ever lit the room you walked
+*into* — it turned a dark room's lights on as you entered, moved your media with
+you, but never darkened the room you *left* or the house when you walked out the
+door. So Friday would light your way forward and leave every room behind you
+burning. This adds the missing "let go" half, under the **same** owner-gated
+`PRESENCE_FOLLOW_ENFORCE` flip as the existing follow — nothing new to enable if
+presence-follow is already enforcing.
+
+- **The room you leave goes dark once it's empty.** When an identified resident
+  moves out of a room, presence-follow now turns off that room's lights — but
+  only after confirming the room is actually empty: no one placed there by the
+  fused whereabouts model *and* no occupancy/presence sensor still seeing it.
+  Fail-closed, so a housemate or guest left behind keeps their lights on.
+- **The house goes dark when everyone leaves.** When the residence goes empty
+  (everyone confidently away), every light still on across the home is turned
+  off. Edge-triggered — it fires once on the home→empty transition, not
+  repeatedly while you're gone.
+- **Still shadow-first.** Both new steps log their would-be action through the
+  kernel actuator seam and actuate only under the owner-gated enforce flip,
+  exactly like the light-on and media follow. The shadow tally / Governance panel
+  now also counts `light_offs` (rooms vacated) and `home_offs` (house darkened).
+
+## [9.240.0] — JARVIS now presses buttons instead of hunting for a media player (#709)
+
+Follow-up to 9.239.0, which stopped the local fast-path from mis-handling button
+commands. The model-driven path had the matching blind spot: a button named like
+a media control (`button.philips_tv_mute`, `button.*_volume_up`) wasn't listed in
+the home context the model sees, so the model never learned the button existed
+and guessed a `media_player` with the same name — then reported
+"media_player.philips_tv_mute not found".
+
+- **Buttons are now in the home context.** The `button` domain is listed
+  alongside lights, media players and the rest, so the model knows a button
+  entity exists and reaches for `press_button` instead of inventing a media
+  player.
+- **control_device redirects buttons.** If the model still aims a
+  `control_device` action at a `button.*` entity, the tool now returns a clear
+  pointer to `press_button` in the same turn — buttons support only `press`,
+  never turn_on/off or volume services — instead of attempting a bogus call.
+- **Clearer tool guidance.** The `press_button` description now spells out that a
+  button named `*_mute` / `*_volume_up` is still a button to press, not a media
+  player to control. Finishes #709.
+
+## [9.239.0] — Button entities no longer get muted by mistake (#709)
+
+Saying something that named a button entity — for example "drück
+button.philips_tv_mute" — could make JARVIS mute a speaker and reply with a
+nonsense confirmation, instead of pressing the button. The deterministic local
+fast-path was matching the trailing "mute" in the entity id against its
+media-volume patterns (which are end-anchored) and acting on a `media_player`
+that was never meant. The fast-path also has no way to press a button at all.
+
+- **Button commands now go to the right place.** Any command that names a
+  `button.*` entity is handed straight to the `press_button` tool — the only
+  path that can press a button — instead of being mis-handled by the local
+  fast-path. This holds even offline, where there is no correct local action for
+  a momentary button press.
+- **Ordinary media commands are unchanged.** "Mute the TV", volume and playback
+  commands with no button id still run on the fast-path exactly as before.
+  Fixes the local-interception half of #709.
+
+## [9.238.0] — Room scoping now covers JARVIS's local fast-path too (#675)
+
+9.237.0 made an unqualified "turn on the lights" scope to the caller's room in the
+model-driven path. But JARVIS answers most such commands in its deterministic local
+fast-path (`local_engine`), *before* any model — and that path wasn't being handed the
+caller's device, so it still turned on every light. This closes that gap, which is the
+path most "turn on the lights" commands actually take.
+
+- **The deterministic fast-path now scopes to your room.** The caller's device id is
+  threaded into the local engine, and an unqualified bulk command for lights, switches or
+  fans scopes to the room that device is in — the same behaviour 9.237.0 added to the model
+  path, now where most commands are handled. Follow-up commands ("also turn on the lights")
+  scope too.
+- **Same guards.** "All the lights / every light / the whole house" stays house-wide; locks
+  and covers are never scoped (house-wide is the safer default for security); honours the
+  `room_aware_commands` toggle (default on). Fixes the remaining half of #675.
+
+## [9.237.0] — "Turn on the lights" now means the room you're in (#675)
+
+When you spoke an unqualified command like "turn on the lights" to a voice satellite,
+JARVIS could act house-wide — turning on every light instead of just the room you were in —
+because scoping the action to your room was left to the model, which doesn't reliably do it.
+Room-aware resolution already knew which room you were speaking from; this makes it a hard
+rule for bulk commands, not just a hint to the model.
+
+- **Deterministic room scoping.** An unqualified bulk command for lights, switches or fans,
+  from a satellite whose Home Assistant **device** is assigned to an area, now scopes to THAT
+  room automatically — no longer dependent on the model passing the area.
+- **"All the lights" still means all.** Explicit whole-home phrasing ("all the lights",
+  "every light", "the whole house") stays house-wide, and naming another room targets that
+  room.
+- **Security stays house-wide.** Locks and covers are deliberately excluded — an unqualified
+  "lock up" still secures the whole home, never just one room.
+- Follows the existing `room_aware_commands` toggle (default on). Fixes #675.
+
+## [9.236.0] — Custom / local model names stay put across a reload (#704)
+
+If you pointed a model tier at a custom or local OpenAI-compatible endpoint (llama.cpp,
+Ollama, or a routing proxy) and set a model id the endpoint doesn't enumerate, the panel
+could silently overwrite your choice on the next settings-tab load — so the model looked
+"erased" after a page reload, an HA restart, or a JARVIS update. The cause: the self-heal
+that swaps out a model a *cloud* provider has retired was also firing for local endpoints,
+whose `/v1/models` is often just the one model currently loaded.
+
+- **Self-heal now applies only to cloud providers** (Groq, OpenAI, Gemini, Anthropic),
+  which publish an authoritative, complete catalog. For custom / Ollama / local endpoints,
+  a configured model id that isn't in the endpoint's reported list is kept exactly as set
+  — never overwritten — and shown selected, with the endpoint's reported models listed
+  alongside so switching stays one click.
+- Fixes #704. (Note: JARVIS still has a single custom endpoint URL per provider; routing
+  several local models through one proxy, as the reporter does, now works reliably because
+  the per-tier model id persists.)
+
+## [9.235.0] — Private memory recall: one resident can't retrieve another's conversations
+
+JARVIS stores every conversation turn in long-term memory and recalls the most
+relevant ones into context on later turns. Until now that recall was household-wide:
+it returned the globally-nearest past conversations regardless of who had said them,
+so one resident asking a broad question could surface another resident's stored
+conversation. This scopes recall to the person speaking.
+
+- **Requester-scoped recall.** Each turn is now stored under the resolved speaker
+  (JARVIS's existing identity resolution — presence / room / face / voice), and recall
+  returns only that person's own memories plus shared and legacy ones. Another
+  *identified* resident's private transcripts are never surfaced. Filters retrieval
+  only — nothing is ever deleted.
+- **No recall regression.** Memories with no resolved owner (anything stored before
+  this release, or any turn where the speaker wasn't identified) stay shared and
+  recallable by everyone, so single-user and shared-household setups behave exactly as
+  before. The memory panel's search is unscoped (owner/admin view).
+- **Owner kill-switch.** Ships ON as a safety default; a new *Private memory recall*
+  switch in the Governance tab reverts to the prior household-wide recall if you want
+  it. Applies across all memory backends (ChromaDB, SQLite FTS5, pgvector — the
+  pgvector table migrates its owner column in place).
+
+## [9.234.0] — See which room a voice command resolves to (#675 follow-up)
+
+A follow-up on #675: when room-aware resolution doesn't scope a command to the right
+room, there was no way to tell whether the satellite's area even reached JARVIS. This
+adds the diagnostic so you can.
+
+- **Room-aware diagnostic log.** Each unqualified voice turn now logs, at DEBUG, the
+  room JARVIS resolved you to and the `device_id` / `satellite_id` it resolved from —
+  e.g. `room-aware: addressed from 'Living Room' (device_id=…, satellite_id=…)`, or
+  `<unknown room>` when the satellite's area didn't reach it. Enable with
+  `logger: custom_components.jarvis: debug`. If it reads `<unknown room>`, the voice
+  satellite's **device** (not just its entities) needs an Area assigned in Home
+  Assistant — that device area is what carries the room to JARVIS.
+- Observability only — no behaviour change; room-aware resolution itself is unchanged.
+
+## [9.233.0] — Phase Q: the spatial model, owner-gated into the Governance tab
+
+The kernel's space/time model has been computing its own view of the home at parity for
+a while; this surfaces the **owner opt-in** that lets it become *authoritative* for the
+first live path — the intrusion investigation's breach-depth map.
+
+- **`space_time_enforce`** joins the Governance tab (capability switch, ships **OFF**,
+  unified via the 9.232 `config_alias` so it agrees with the legacy
+  `space_time_enforce` config key). Turn it on and the kernel spatial model (areas,
+  adjacency, floor plan) produces the breach-depth map — **but only when it reproduces
+  the legacy residence-graph map exactly**, so the safety behaviour is unchanged; any
+  divergence or error falls back to the legacy map.
+- The honest point of the flip: it makes the kernel the *authoritative producer* of a
+  real presence/coverage path without changing what the intrusion logic does — Phase Q's
+  owner-gated enforce step. Fail-safe and reversible; all seven kernel gates stay green.
+
+## [9.232.0] — The autonomy ladder comes to the Governance tab
+
+The kernel's graduated-autonomy rungs were owner opt-ins, but scattered: one lived in a
+settings toggle, the other two were config-key only with no UI. This brings all three
+into the Governance tab as proper switches — and unifies them so there's a single
+source of truth, no matter which surface you use.
+
+- **Three rungs, surfaced.** **Graduated autonomy** (`autonomy_enforce` — approved
+  automations auto-execute, SECURITY never does), **Contextual autonomy**
+  (`contextual_autonomy_enforce` — a restrictive context tightens back to ask-first),
+  and **Earned autonomy** (`autonomy_earned_enforce` — a capability must earn the top
+  rung from its track record) now appear as owner opt-in capability switches. All ship
+  **OFF**; each is *downward-only* (it can only make JARVIS more cautious, never free
+  it) and fail-safe.
+- **One source of truth.** The registry gained an optional `config_alias`, so a
+  Governance switch and a legacy config key / existing settings toggle for the same
+  rung always agree: the switch reflects the *effective* state (module flag **or** the
+  legacy key), flipping it writes the legacy key too (and syncs the live runtime config
+  so a pre-existing toggle updates at once), and boot-time override application reads
+  either. No divergence, no behaviour change to existing opt-ins.
+- Additive and behaviour-preserving — nothing ships on, no consumer's own read changes,
+  and all seven kernel governance gates stay green.
+
+## [9.231.0] — SECURITY can now require step-up authentication (owner opt-in)
+
+The 9.230.0 step-up mechanism produced an AUTHENTICATION proof but nothing acted on
+it — the assertion-tier shadow only logged which SECURITY actions *would* be held. This
+adds the enforce rule the shadow has been proving, behind an owner-flipped switch that
+**ships OFF** (behaviour-identical to the shadow until you turn it on).
+
+- **The rule.** With **"SECURITY needs step-up authentication"**
+  (`ASSERTION_AUTHENTICATION_ENFORCE`) on, a SECURITY action (unlock, disarm) by a
+  resident who is only passively recognised (face/voice) is **held** until they step up
+  with their PIN. It runs through the same authority enforce belt as the other rungs.
+- **Only ever tightens, and fails open.** It can only turn an allow into a hold, only
+  for SECURITY capabilities, only on the identity-blind path the shadow measured, and
+  **only when a PIN is actually configured for that person** — so it can never lock
+  anyone out of a home that never set one up. Any fault leaves the action's prior
+  outcome unchanged.
+- **Owner-gated, default OFF.** Ships behaviour-identical to today; flip it from the
+  Governance tab when you want it (pairs with the step-up card and the assertion-tier
+  evidence readout). All seven kernel governance gates stay green.
+
+## [9.230.0] — Step-up authentication: the AUTHENTICATION tier (shadow)
+
+The assertion ladder has always had the tiers — `presence → recognition →
+authentication → trust` — but nothing **produced** an authentication proof: passive
+face/voice recognition tops out at RECOGNITION. This adds the missing mechanism: a
+resident can deliberately **prove** their identity with a PIN, lifting them to the
+AUTHENTICATION tier. **Shadow-only** — it gates nothing yet; it proves the mechanism
+and feeds the assertion-tier evidence readout, ahead of a future owner-gated
+"SECURITY requires authentication" rule.
+
+- **Step-up with a PIN.** A new `step_up_auth` module records a resident as
+  authenticated for a bounded window (`step_up_ttl`, default 5 min) once they enter
+  their PIN. `effective_tier()` then lifts them from RECOGNITION to AUTHENTICATION
+  while the proof is live — which the 9.229.0 assertion-tier readout now shows.
+- **Panel card.** The Governance tab gains a **Step-up authentication** card: set a
+  household or per-person PIN (write-only — never shown back), authenticate a resident,
+  and see who currently holds a live proof. Backed by read-only
+  `jarvis/step_up_status` and the `jarvis/step_up_authenticate` / `jarvis/step_up_set_pin`
+  commands.
+- **Security hygiene.** PINs are compared in constant time, never logged or echoed,
+  and redacted from diagnostics; repeated wrong PINs trigger a short lockout. PINs
+  travel only over Home Assistant's already-authenticated websocket.
+- **Still observe-only.** No enforce flip, no default change — the assertion-tier guard
+  stays a shadow. All seven kernel governance gates stay green.
+
+## [9.229.0] — See what the observe-only guards have seen
+
+The two running safety shadows now show their work. Until now they tallied in the
+background — one surfaced only in a diagnostics download, the other kept no count at
+all — so there was no way to judge, from the panel, whether either is ready to turn
+on. This adds a read-only **evidence readout** in the Governance tab, beside the
+switches, for both. It flips nothing.
+
+- **Presence-follow now keeps a tally.** "The house follows you" previously left no
+  trace beyond log lines (its per-tick count was discarded). It now records how
+  often a follow *would* have fired — **media vs lights, by person and by room**,
+  with the most recent plan as a sample — in `hass.data`, exposed via a new
+  `follow_summary()` and included in **Download Diagnostics** under `presence_follow`.
+- **Both shadows in the Governance tab.** A new `jarvis/get_shadow_evidence`
+  websocket command feeds a readout under the switches: the **assertion-tier** shadow
+  (SECURITY actions backed below authentication, by capability) and the
+  **presence-follow** shadow (follows by person/room, with enforce/shadow/enabled
+  state). The assertion-tier evidence was previously diagnostics-only.
+- **Why it matters.** You can't earn a flip against evidence you can't see. This is
+  the prerequisite for ever defensibly turning on either guard — it adds visibility
+  only, changes no default, and actuates nothing. The tally is in-memory and resets
+  on restart; all seven kernel governance gates stay green.
+
+## [9.228.0] — "The house follows you" now reaches the lights (shadow)
+
+Widening the 9.227.0 follow step beyond media: when an identified resident moves
+between rooms, JARVIS now also considers **turning on the lights** in the room they
+entered — still **observe-only** by default.
+
+- **Lights join the follow.** On a resident's room change, alongside the would-be
+  media move, JARVIS looks at the lights in the room they entered and, if any are
+  off, logs the would-be `light.turn_on` (*"would turn on 2 light(s) in the
+  Office"*) through the kernel actuator seam. By default it still **actuates
+  nothing**.
+- **Same owner-gated switch.** The existing **"The house follows you"** switch
+  (`PRESENCE_FOLLOW_ENFORCE`, ships **OFF**) now governs both the media move and the
+  light-on; flip it only when you want the behaviour. Both run through the universal
+  actuator seam, never a raw service call.
+- **Conservative & fail-safe.** Lights are only turned on (never off), only for a
+  room the resident actually entered, and only those currently off; it reuses the
+  same movement tracker and `person_whereabouts` / `presence_follow` kill-switches,
+  and any error simply does nothing. All seven kernel governance gates stay green.
+
+## [9.227.0] — Groundwork for "the house follows you" (shadow)
+
+The boldest Ambient Presence step, shipped **observe-only**: as an identified
+resident moves between rooms, JARVIS now works out what it would take to bring
+their media with them — and, for now, just **logs** it.
+
+- **Follow, in shadow.** On a resident's room change, JARVIS looks at what was
+  playing in the room they left and a speaker in the room they entered, and logs
+  the would-be move (*"would follow Sam to the Office — resume music from
+  media_player.kitchen on media_player.office"*) through the kernel actuator seam.
+  By default it **actuates nothing**.
+- **Owner-gated enforce.** A new **"The house follows you"** switch in the panel
+  Governance tab (`PRESENCE_FOLLOW_ENFORCE`, ships **OFF**) turns the logged plan
+  into a real one-step `play_media` on the target — performed through the universal
+  actuator seam, never a raw service call. Flip it only when you want the behaviour;
+  it's never enabled automatically.
+- **Conservative & fail-safe.** Only identified residents are followed, only when
+  something is actually playing and the destination has a speaker; it keeps its own
+  movement tracker (so it never disturbs the 9.226.0 context), honours
+  `person_whereabouts` and a `presence_follow` kill-switch, and any error simply
+  does nothing. All seven kernel governance gates stay green.
+
+## [9.226.0] — JARVIS notices when you move between rooms
+
+Deepening Ambient Presence further: the proactive brain now sees **movement**, not
+just a static snapshot of who's where. When it reasons about a home event, its
+context says who just **arrived in** a room or **moved between** rooms since the
+last check — so it can react to someone who just walked in, not only to who was
+already there.
+
+- **Movement in the reasoning context.** Building on 9.222.0 (who's in which room)
+  and 9.219.0–9.220.0 (the fused per-person model), a new room-transition tracker
+  notes each identified person's room changes and folds them into the observer's
+  presence context: *"Sam just moved from the Kitchen to the Office; Dana just
+  arrived in the Den."*
+- **Conservative tracking.** Only a known room updates a person's last position —
+  if their room briefly goes unknown, their last placement is kept, so re-appearing
+  elsewhere later reads as a real move rather than a false "arrival."
+- Additive context only — no new announcement, no actuation, no authority change.
+  Honours the existing `person_whereabouts` kill-switch; the detector is bounded
+  and fully fail-safe. (It feeds reasoning that already runs; it does not add a new
+  always-on trigger — acting *on* movement is a later, owner-gated step.)
+
+## [9.225.0] — JARVIS greets you where you are
+
+Deepening Ambient Presence (building on 9.222.0's per-person room model): the
+welcome‑home greeting now plays on the speakers in **the room you actually walked
+into**, instead of the whole house.
+
+- **Greeted at the door, not everywhere.** When you arrive and JARVIS's
+  whereabouts model has placed you in a room (e.g. a face sighting at the entry
+  camera), the greeting speaks there. If it can't tell which room yet, it falls
+  back to your usual house‑wide announcement target — exactly today's behaviour.
+- **Reusable foundation.** Two helpers make presence‑aware output routing general:
+  `audio_routing.speakers_in_room` (a whereabouts room → that area's speakers) and
+  `audio_routing.speakers_for_person` (an identified person → the speakers in the
+  room they're in). Future person‑directed lines can route the same way.
+- **Opt‑out + gated.** New `greeting_follow_presence` (on by default) turns the
+  room‑routing off for greetings; it also requires the `person_whereabouts` model.
+  Additive only — it chooses *which* existing speakers a greeting that already
+  happens uses, never a new announcement, and never actuates anything.
+
+## [9.224.0] — JARVIS can pick up its train of thought after a restart
+
+When Home Assistant restarts, JARVIS already captures a snapshot of what it was
+doing — its active goals, open situations, and (as of the Phase I-B work) what it
+was *thinking*: the intent it was pursuing and the plan it had chosen. The seam to
+**speak that aloud on the next boot** was wired but spoke the raw internal summary.
+This makes the spoken resume a real, natural line and gives you a switch for it.
+
+- **A spoken line fit to be heard.** The boot resume now says something human —
+  *"I'm back online. Before the restart, I was working on prepping the house for
+  guests. My next step was turning on the porch light. I'm still tracking 2 goals
+  and 1 open situation."* — instead of the `key=value` form that belongs in a log.
+  The log line is unchanged.
+- **An owner switch in Governance.** A new **"Speak the boot resume aloud"** switch
+  (`CONTINUITY_RESUME_ANNOUNCE`) sits alongside the existing cognitive-continuity
+  switch in the panel's Governance tab. Both ship **OFF**, so startup is silent and
+  behaviour-identical to today until you turn them on. With announce on, the
+  "Cognitive continuity resume" switch decides whether the spoken line is what
+  JARVIS was *thinking* or just what it had *committed to*.
+- Fail-safe throughout: no snapshot, no speakers, or any error simply says nothing
+  and never affects startup. Corrects the stale governance note that said the
+  resume announce wasn't wired yet. All seven kernel gates green.
+
+## [9.223.0] — Groundwork: tell a recognised face apart from a proven identity
+
+An internal, observe-only step toward *"the most sensitive actions should need more
+than a recognised face."* JARVIS's authority engine already knows **who** is asking
+and how confident it is, but not **how** that identity was established — a camera
+that recognises your face and an explicit identity proof looked identical to it.
+
+- **Assertion ladder.** The authority request can now carry an assertion *tier* —
+  presence → recognition → authentication → trust — naming how strongly identity was
+  established. Passive face/voiceprint recognition is **recognition**, which sits
+  *below* authentication on purpose.
+- **Shadow measurement (no behaviour change).** For every SECURITY action
+  (unlock, disarm, open the garage), JARVIS now logs and counts when it is backed
+  only by presence or a recognised face — exactly the cases a future "SECURITY
+  requires authentication" rule would hold. This is pure evidence-gathering: nothing
+  is blocked, the authority policy still ignores the tier, and the counts surface in
+  the authority parity diagnostics.
+- Observe-only and reversible (kill-switch `ASSERTION_TIER_SHADOW`); all seven kernel
+  governance gates stay green. The enforce step — actually requiring authentication —
+  is a separate, owner-approved flip, not in this release.
+
+## [9.222.0] — The proactive brain now knows who is in which room
+
+JARVIS's Ambient Presence model (who is in which room — fused from `person.state`,
+face recognition, mmWave occupancy and who just spoke, built across 9.219.0–9.220.0)
+was, until now, only used when you talked to JARVIS. This threads it into the
+**proactive Observer** too, so JARVIS reasons about events with presence in mind.
+
+- **Events are weighed against who's actually there.** When the Observer reasons
+  about a state change, its context now carries the per-person room model *and*
+  specifically who is in the room the event happened in. Motion in a room someone
+  is already sitting in is unremarkable; the same motion in a room everyone has
+  left is worth a second look — the brain can now tell the difference.
+- **"Who's where" reaches the reasoning tier.** The same `Who's where: …` summary
+  you'd get in conversation now enriches proactive decisions — e.g. *"in this room
+  (Office): Sam; Who's where: Sam in the Office (just now), Dana home (room
+  unknown)."*
+- Additive context only — no new tool, no actuation, no authority change. Honours
+  the existing `person_whereabouts` kill-switch (off ⇒ the Observer's presence
+  context is exactly as before), and the fusion runs **once** per event. The
+  `whereabouts_clause` helper gained an optional precomputed-model argument so the
+  Observer never computes the model twice.
+
+## [9.221.0] — Switch a camera between HD and SD in the live view
+
+A camera that publishes more than one stream — a full-resolution main feed and a
+lighter sub-stream — can now be switched between them right in the Camera Watch
+tile, no digging through Home Assistant. A community request from the forum.
+
+- **Live HD/SD chips.** Give a camera a `camera_streams` entry (panel →
+  **Cameras → HD/SD stream sources**) and the live tile grows a small
+  quality-chip row. Click a chip and the feed re-attaches to that source on the
+  spot — handy on a slow phone connection. The chips only appear when a camera
+  lists two or more streams, so nothing changes for single-stream cameras.
+- **Your pick sticks.** The chosen quality is remembered per browser (like the
+  active-camera pick), and the first entry is the default — make it your HD /
+  primary source.
+- **Viewer-side only, never degrades JARVIS.** This is purely which stream *you*
+  watch. JARVIS's own vision keeps sourcing frames from the camera (or its
+  `camera_overrides` restream), so switching the tile to SD never lowers the
+  quality of what JARVIS actually sees or reasons over.
+- Config is a JSON map `camera → [{label, src}]` surfaced to the panel like
+  `camera_overrides`/`camera_names`; sanitized server-side (blanks and malformed
+  entries dropped, a missing label falls back to the source's entity tail). No
+  new tool, no actuator surface, no kernel change.
+
+## [9.220.0] — The person who speaks to JARVIS is placed in the room they spoke from
+
+The next Ambient Presence step: voice-identify the speaker and feed it into
+whereabouts. JARVIS already identifies who's speaking (`identity.resolve` fuses a
+face recognition and, when a speaker-ID backend is configured, a **voiceprint**
+tier) — this threads that into the per-person room model (9.219.0).
+
+- **Speak and you're placed.** When a turn comes from a voice satellite and
+  face/voice actually identifies the speaker, JARVIS records that person as being in
+  **the room they spoke from** (the satellite's HA area, per the room-aware work in
+  9.218.0). That's the strongest, freshest location fix there is — it wins over a
+  camera sighting and frees the sole-occupant inference to place everyone else.
+- **Only when truly identified.** The fix is recorded *only* when identity is
+  established by face or voice — never on presence alone (which would be circular),
+  and never for an unidentified speaker. "When possible": with a voice-ID backend
+  or face recognition it fires; otherwise it simply contributes nothing.
+- Surfaces in the same "Who's where" context line — *"Sam in the Office (just
+  now)"* — so JARVIS knows who it's talking to and where they are. Additive, no
+  tool or actuator change; honours the `person_whereabouts` kill-switch; the fix
+  ages out after a couple of minutes.
+
+## [9.219.0] — JARVIS knows who is in which room
+
+The next step on the Ambient Presence track: per-person *whereabouts*. JARVIS
+already knew **who was home** (`person.*` + device-tracker fusion) and **which
+rooms were occupied** (mmWave), but those were separate — the context said "Sam is
+home" next to an anonymous "Office occupied (1 person)." Now it fuses them into
+**who is in which room**.
+
+- **Per-person room fusion.** A new resolver combines `person.state`, recent face
+  recognition (who → which camera → which room), and mmWave room occupancy into a
+  best-known room per identified person, surfaced in the presence context JARVIS
+  sees — so it can answer "where's Dana?" and act with that knowledge.
+- **Conservative and honest.** A face sighting pins the room; otherwise a room is
+  attributed to a person **only** in the unambiguous sole-occupant case (one home
+  resident unlocated, one occupied room free, no guest seen, not a multi-occupant
+  room). Any occupied room it can't safely attribute stays *"occupied
+  (unidentified)"* — JARVIS never guesses that "Sam is in the kitchen" when it
+  might be a guest.
+- Additive context only — no new tool, no actuator change. On by default; set
+  `person_whereabouts: false` to drop the clause.
+
+Groundwork for voice-identifying the speaker next: once JARVIS knows who is where,
+attributing a spoken turn to a person (and their room, per the room-aware work in
+9.218.0) completes the "who is speaking, from where" picture.
+
+## [9.218.0] — JARVIS knows which room you're speaking from (#675)
+
+Ask a voice satellite to "turn on the lights" or "play music" without naming a
+place and JARVIS now treats it the way a butler standing in the room would — it
+means *this* room. Until now the per-turn context told the model the time,
+presence, and weather, but never **which room the command came from**, so an
+unqualified command had no location signal: the model guessed, or reached for
+"all the lights." (Music was the one exception — `play_music` already routed to
+the caller's room.)
+
+- **Room-aware command resolution.** Every turn now carries the caller's room,
+  resolved from the voice satellite's Home Assistant area (device area, with the
+  satellite entity's area as a fallback — the same resolution music routing uses).
+  An unqualified command resolves to that room, and JARVIS prefers entities there
+  rather than acting house-wide.
+- **Confirms instead of blasting when the room is unknown.** On a chat/text turn,
+  or from a satellite with no area assigned, a locationless command that would
+  otherwise sweep the whole house (all lights, every speaker) makes JARVIS ask
+  *which* room or entities first — never turn on everything by default.
+- Pure context + guidance: it adds no tool and changes no actuator, so the
+  authority gate and confirmations are untouched. On by default; set
+  `room_aware_commands: false` to revert to the prior location-agnostic behavior.
+  Distinct from `room_routing`, which chooses *which speaker replies*.
+
+The first step on the Ambient Presence track (`docs/MCU_FIDELITY.md`): JARVIS
+knowing what room it's in is the foundation the rest of presence continuity builds
+on.
+
+## [9.217.0] — Overlay device pins and camera coverage on the 3D Residence model (#676)
+
+The Residence tab renders the rotatable 3D house, but device state and camera
+coverage lived only in the Settings → Floor Plan editor — an editing context, not
+a monitoring one. Two new toggles put those layers on the live model:
+
+- **Devices** overlays `floor_plan_entities` as pins at their real place on the
+  model, each coloured by live state with a short value (a light's `ON`, a
+  sensor's reading, a door's `OPEN`/`SHUT`) via the same `_entMarkerStyle` the
+  editor uses — so the Residence tab shows at a glance which lights are on and
+  which rooms are occupied.
+- **Cameras** overlays `floor_plan_cameras` as FOV coverage cones, ray-cast
+  against the saved walls (clipped the same way the 2D editor clips them, bleeding
+  through door/window openings) so you can see which camera confirms which area.
+- Both layers are **projected onto each item's storey floor plane and rotate with
+  the model** — they're drawn through the model's own projection, not as fixed
+  leader lines (those were retired in v7.94.x because they can't anchor on a
+  rotatable model). Rotating, tilting, zooming, or isolating a floor all keep the
+  pins and cones in place.
+- Off by default; each toggle re-renders instantly and respects the floor
+  selector (All, or a single storey).
+
+## [9.216.0] — Briefings now carry the weather forecast, not just the current temperature (#679)
+
+Morning and night briefings only ever reported the current condition and
+temperature (plus, at most, a high/low from a legacy forecast attribute). A
+household could teach JARVIS "briefings must include the local forecast" in the
+knowledge store, but the briefing path never gathered a forecast — so there was
+nothing in context for the model to say, and the taught preference did nothing.
+
+- **`_gather_weather` now fetches daily + hourly forecasts** via the
+  `weather.get_forecasts` service (`return_response`), falling back to the legacy
+  `forecast` state attribute so older weather entities still work.
+- **Period-aware:** morning/day briefings include *today's* forecast (condition,
+  high/low, precipitation when present); evening/night briefings include the
+  **overnight low** (the minimum over the next ~12 h of hourly forecast, or
+  today's `templow` as a fallback) and **tomorrow's** forecast.
+- Because the forecast is now in the briefing context, a taught "include the
+  forecast" preference is finally honoured — the composer states only facts in
+  context, and now the forecast is one of them.
+- Safe fallbacks throughout: no weather entity, no forecast service, or an error
+  degrades to the current-condition summary rather than failing the briefing.
+
+## [9.215.0] — JARVIS can press button entities now (#678)
+
+Button entities (an Ambilight toggle, an HDMI-input select, a `restart` /
+`identify` button) are momentary one-shot actuators that support **only**
+`button.press`. JARVIS had no tool for them, so when asked to "press the
+Ambilight button" the model reached for `control_device` with `turn_on`, which
+buttons don't support — the press failed and Home Assistant Assist ended up
+driving the TV instead of JARVIS.
+
+- **New `press_button` tool** calls `button.press` for a `button.*` entity. It's
+  in `JARVIS_TOOLS`, `_TOOL_MAP` and the slim tool set, so the model has it even
+  on the size-limited (413) retry.
+- **Runs through the same actuator seam** as `control_device` and
+  `run_scene_or_script` — kernel-planner execution, authority gate, and an
+  actuation event on the bus — not a bare service call. A press has no
+  deterministic end-state, so there's no verify/outcome step.
+- Rejects a non-`button.` entity with a clear message pointing back at
+  `control_device`, so a mistaken call fails loudly instead of silently.
+
+## [9.214.0] — Newer OpenAI models that need the Responses API get their tools back (#680)
+
+Switching the provider to a newer OpenAI model (the gpt-5 / gpt-6 generation,
+e.g. `gpt-6-luna`) made entity control and queries stop working — the agent
+answered without ever calling a tool, logging `0 tool(s) available`. Those
+models are served through the **Responses API** and reject the Chat Completions
+`tools` parameter; JARVIS misread that 400 as "this model can't call tools",
+silently dropped every tool, and answered in prose. So Home Assistant Assist
+kept controlling the home and JARVIS couldn't.
+
+- **The OpenAI provider now re-issues a rejected tools turn on the Responses
+  API** — the request (messages + tools, including the tool-call round-trip) and
+  the reply are translated to and from the Responses shapes, so the agent's tool
+  loop is unchanged and multi-step tool use keeps working. A model proven to need
+  this is remembered, so later turns skip the doomed Chat Completions attempt.
+- **A request-shape rejection is no longer mistaken for "no tool support."** A
+  400 that names the `tools` / `tool_choice` parameter, or points at the Responses
+  API, means the model *can* call tools another way — it no longer blinds the turn
+  by dropping every tool. A genuinely tool-less model (Groq/Gemini) still answers
+  in prose as before (#557).
+- **Honest failure instead of a silent one.** If the model needs the Responses
+  API but it can't be reached (the bundled `openai` is too old), JARVIS says so
+  plainly and raises a Repair, rather than pretending the action happened.
+- Bundled `openai` requirement raised to `>=1.66.0` (the floor that ships the
+  Responses API), so the path is available on a normal install.
+
+## [9.213.0] — Camera talkback works through a Dahua/Lorex NVR now (#552)
+
+The talk half (9.167.0) speaks through a camera's go2rtc backchannel — but its
+capability probe asked go2rtc for the plain stream, where an NVR-fronted camera
+reports only its own mic (`recvonly`). The two-way backchannel only appears when
+you *request the microphone*, so JARVIS saw `recvonly`, called the camera
+listen-only, and refused — even on cameras that fully support talkback (every
+channel on a Lorex Fusion NVR, in the setup that surfaced this).
+
+- **The probe now asks for the microphone** (`?src=…&microphone`), so go2rtc
+  negotiates and reports the real `sendonly` backchannel. Talkback is detected
+  correctly on NVR-fronted Dahua/Lorex cameras.
+- **Handles go2rtc's single-stream response** (`?src=X`) as well as the stream
+  list — either shape resolves the camera's tracks.
+- **Drives an `L16/8000` backchannel** (what these NVRs advertise) by pushing
+  pcma and letting go2rtc transcode, rather than emitting a raw-PCM codec go2rtc
+  may not produce.
+
+Nest cameras stay listen-only (Google's SDM API exposes no talkback), so the
+probe still correctly refuses those. A follow-up to #552, from a Lorex Fusion
+N843A8 (8× two-way cameras) go2rtc capture that showed the backchannel is there.
+
+## [9.212.0] — Listening to a camera finds the audio stream by itself (#552)
+
+The listen half (9.209.0) pulled audio from the camera's stream — but on a
+Frigate setup the camera entity exposes the detect/record restream, which
+carries **no audio**, so `listen_to_camera` came back "no audio" even when the
+camera had a mic. The audio lives on Frigate's `#audio=…` live stream (the `_2`
+stream most setups also use for the two-way backchannel).
+
+- **JARVIS now prefers the audio-bearing go2rtc stream.** When go2rtc is
+  configured and the camera is in your backchannel map (the Frigate `_2` stream),
+  listening reads that stream — the one that actually carries audio — instead of
+  Home Assistant's audio-less restream, with no per-camera `camera_listen_source`
+  needed.
+- **Automatic fallback.** If the stream it tries turns out to have no audio
+  track, JARVIS retries on the go2rtc `_2` stream before giving up — so a
+  `camera_listen_source` pointed at the wrong (audio-less) stream now
+  self-corrects.
+- **Clearer failure.** When nothing carries audio, the message says the stream
+  has no audio and points you at `camera_listen_source`, instead of a vague
+  "no audio."
+
+A follow-up to the #552 listen half, from a real Frigate + Dahua multi-camera
+setup.
+
+## [9.211.0] — JARVIS will tell a joke when you actually ask (#648)
+
+JARVIS's humour is dry, understated asides woven into useful replies — by
+design. But asked outright to *"tell a joke"* or *"be funny,"* it would decline
+and steer back to the household, which came across as humourless. Now a genuine
+request for levity gets a brief, in-character witticism before JARVIS carries on.
+
+- **Asked-for jokes are obliged.** When things are calm and you sincerely ask
+  JARVIS to tell a joke or be funny, it offers one short, dry, in-character line
+  and then returns to being useful — instead of refusing.
+- **The character is unchanged otherwise.** Unprompted, the wit stays a dry
+  aside, not comedy on demand; genuine gravity (a safety alert, a fault) still
+  silences it entirely — JARVIS doesn't quip during a smoke alarm. Your existing
+  wit/banter level still applies (set it to plain and JARVIS stays strictly
+  functional, jokes included).
+- **Safety is untouched.** This is only about harmless levity. Commands to
+  ignore or override JARVIS's directives or safety rules are still refused,
+  however they're framed — that boundary is deliberate and unchanged.
+
+Reported by @illuminaticaxt-glitch (#648).
+
+## [9.210.0] — Calendar lookups for a specific date actually work now (#632)
+
+Asking JARVIS *"what's on the calendar on the 18th?"* could come back "nothing"
+even when the day had events. On smaller/local models (the reporter runs
+nemotron-bolt) the model calls `calendar_lookup` but puts the **date** into its
+`query` field — which is a title/description *text* filter, so it matched no
+event and the day looked empty.
+
+- **New `date` parameter on `calendar_lookup`.** For a specific day, JARVIS now
+  passes `date` (YYYY-MM-DD) and gets just that day's events — and the search
+  window widens to reach it, so a date months out resolves too, not only within
+  the default 31 days.
+- **A date put in `query` is treated as a date, not a title filter.** If the
+  model drops a date into `query` ("December 18", "18.12", or a spoken
+  "achtzehnten Dezember"), JARVIS recognises it as a date instead of filtering
+  every event out: it narrows to that day when it can pin it, otherwise returns
+  the window so the model can read the real dates. Genuine text filters
+  ("birthday", "waste") behave exactly as before. English, German and several
+  other locales' month names are recognised.
+- **Diagnostic logging** at DEBUG for calendar reads and writes (entities,
+  window, parsed date, raw vs. filtered counts; and the create payload/outcome),
+  so a future "calendar isn't working" report can be pinned down from the logs.
+
+Reported by @illuminaticaxt-glitch (#632), with a debug log that showed the tool
+being called but the lookup returning nothing.
+
+## [9.209.0] — JARVIS can listen to a camera, not just speak through it (#552, listen half)
+
+The two-way camera audio talk half shipped in 9.167.0 (`jarvis.camera_speak`).
+This adds the direction the issue actually asked for: JARVIS can now **hear** a
+camera — capture a few seconds of its audio and tell you what's going on.
+
+- **New `listen_to_camera` tool.** Ask *"can you hear anyone in the garage?"*,
+  *"what's that noise at the front door?"*, *"listen to the nursery"* — JARVIS
+  captures a short window of that camera's audio and transcribes it, then
+  answers. Pair it with `look_at_camera` to both see and hear a place.
+- **On-demand only, never continuous.** Each call grabs a *bounded* window
+  (default 8s, max 30s) — there is no always-on recording of a camera's audio.
+- **Off by default, separately gated.** Camera audio is privacy-sensitive, so
+  listening ships **off**: turn on *Listen to cameras* under **Settings →
+  Cameras** (a new toggle beside the talk-half controls), with a clear consent
+  confirmation. Until then, the tool politely declines.
+- **Works with your existing setup.** Audio is pulled from the camera's own
+  stream (via ffmpeg) and transcribed by your configured speech-to-text engine
+  (or a specific one you name). For cameras whose audio lives on a particular
+  sub-stream, an optional per-camera **Listen source map** lets you point JARVIS
+  at the exact RTSP URL (e.g. a Hikvision/Frigate channel).
+- Fail-soft throughout: a missing source, no STT engine, or a silent stream each
+  return a clear message rather than an error.
+
+With this, **#552 (two-way camera audio) is complete** — JARVIS can both speak
+through and listen to a camera. Requested by @illuminaticaxt-glitch.
+
+## [9.208.0] — Play music by voice with Music Assistant, routed to the right room (#593)
+
+JARVIS's media controls only did transport and volume (play/pause/next, set
+volume) — there was no way to actually *start* music. You can now ask JARVIS to
+play a song, artist, album, playlist or radio station, and it plays on the right
+speaker.
+
+- **New `play_music` tool.** Plays via Home Assistant's `music_assistant`
+  integration (`music_assistant.play_media`). Say *"play some Michael Jackson"*,
+  *"put on my chill playlist"*, *"play BBC Radio 1 in the kitchen"* — the model
+  supplies only *what* to play (and, optionally, a room or speaker **name**).
+- **Deterministic speaker routing — the model never guesses an entity id.**
+  JARVIS resolves the target itself: a named speaker → that player; a named room
+  → the best Music Assistant speaker there; otherwise **follow-me** — the room
+  the request was spoken in. Within a room a real speaker is preferred over a TV.
+- **No blind cross-room playback.** If the room you asked for (or are in) has no
+  Music Assistant speaker, JARVIS says so and asks which room, rather than
+  blasting music somewhere random. From the chat panel with one speaker it just
+  plays; with several it asks which room.
+- **Robust lookup.** A plain-text query is played directly; if Music Assistant
+  can't resolve it, JARVIS falls back to `music_assistant.search` (using the
+  current `config_entry_id` + `name` contract) to find a URI, then plays that —
+  so local folders, playlists and radio resolve reliably.
+- Works on small/local models too: the routing, filtering and fallback all run
+  in Python, so the model only has to extract the query. `play_music` is kept in
+  the slim tool set so a size-limited retry can't drop it.
+
+Based on a detailed feature request and field-tested prototypes by
+@illuminaticaxt-glitch, with design review by @epajfl00 (#593).
+
+## [9.207.0] — Per-person, presence-aware form of address (#597)
+
+JARVIS's form of address was a single global string (`honorific`, default "sir"),
+so a two-adult household got "sir" for everyone. You can now map a form of
+address per resident and have JARVIS pick it from who's actually home.
+
+- **New config.** `honorific_by_person` — a map from person entity to honorific,
+  e.g. `{"person.sindy": "ma'am", "person.joseph": "sir"}` — plus
+  `honorific_require_sole_occupant` (default **on**).
+- **Presence-aware resolution.** A new `honorific.resolve()` helper returns a
+  mapped person's honorific **only when they're the one home** (by default, the
+  sole occupant); otherwise it uses the global `honorific`. The conversation,
+  proactive-audio and briefing paths now resolve through it. It never raises —
+  any lookup problem falls back to the global value, and an install with no
+  mapping behaves exactly as before.
+- **Blank global preserved.** An explicitly-empty global honorific still means
+  "no form of address" — it's only overridden when a per-person mapping actually
+  applies.
+- **Panel.** Settings → Persona & Core gains a *Per-person address* JSON map and
+  an *Only when sole occupant* toggle; both are panel-writable and persisted.
+
+Reported with a precise design + implementation notes by @epajfl00 (#597).
+
+## [9.206.0] — Residence config: no contradictory chimney count when there's no chimney (#631)
+
+Under **Settings → Residence**, setting **Chimney** to **None** still left **Chimneys**
+showing `1`, which read as a contradiction (no chimney, yet "1 chimney").
+
+- The **Chimneys** control is now disabled and shows `0` whenever **Chimney** is
+  **None**; selecting an actual side (East/West/Center) re-enables it with the
+  usual 1–4 choice. The count dropdown only offers `0` in the None case, so a
+  real side can't be paired with a 0 count either.
+- `_houseSpec()` no longer forces the count to a minimum of 1 when the side is
+  `none` — it reports `0` chimneys, matching the 3D view (which already draws no
+  chimney for a `none` side). Any real side keeps the 1–4 clamp, so existing
+  homes render exactly as before.
+
+Frontend-only; reported with a precise fix by @epajfl00 (#631).
+
+## [9.205.0] — Canonical SQLite connection handling: decision records + migration logging (closes #636)
+
+Final increment of #636 (standardize SQLite connection handling), after the
+embeddings (9.199.0), memory (9.203.0) and documents (9.204.0) stores. This
+converts the last store — `decision_record.py` — and fixes the issue's Finding #3.
+
+- **Canonical connection.** `_connect()` opened a bare `sqlite3.connect()` with no
+  explicit timeout. It now opens through `kernel.persistence.connect` (the shared
+  `ClosingConnection` + the project-wide 10s busy-timeout), matching the other
+  stores. Because this module is deliberately dependency-light and must keep
+  logging decisions even if the kernel layer is unavailable, it falls back to a
+  bare connection when `persistence` can't be imported.
+- **Finding #3 — migration failures no longer hidden.** The post-schema
+  `ALTER TABLE` migration (adding `ref` / `correlation_id` to old databases) was
+  wrapped in a bare `except: pass`, so a failed migration was swallowed silently
+  and callers could operate against a schema that wasn't fully up to date. It now
+  logs a warning with the database path and the error, so the condition is
+  diagnosable instead of invisible.
+
+All four SQLite stores flagged in the issue — `embeddings`, `memory`,
+`documents`, `decision_record` — now use `kernel.persistence.connect`
+(`KERNEL_ADOPTION.md` regenerated). This **closes #636**. Raised by
+@crashoveride720.
+
+## [9.204.0] — Canonical SQLite connection handling: documents store (part of #636)
+
+Third increment of #636 (standardize SQLite connection handling), after the
+embeddings (9.199.0) and memory (9.203.0) stores. `documents.py` opened bare
+`sqlite3.connect()` handles across seven sites and closed them by hand, so an
+exception between open and close leaked the connection and its write lock.
+
+- All seven sites — `_init_fts`, `_forget_source`, the ingest FTS write, the
+  `_watch_seen` / `_mark_watch_seen` watch-state tables, the `search_documents`
+  FTS query, and the `library_status` counts — now open through
+  `kernel.persistence.connect` as a context manager
+  (`with persistence.connect(_DB_PATH) as conn:`), which commits on success,
+  rolls back on error, and **always** closes, with the project-wide 10s
+  busy-timeout (vs sqlite's 5s default on a bare connect). `sqlite3` is kept only
+  where still needed (`sqlite3.Row` in the search and status paths). Behavior is
+  otherwise unchanged — same FTS5 schema, same queries — and the ChromaDB path
+  is untouched.
+
+`documents` is now recorded as an adopter of the `persistence` kernel module
+(regenerated `KERNEL_ADOPTION.md`). Remaining #636 store: `decision_record.py`
+(+ its Finding #3 migration-logging), which closes #636. Raised by
+@crashoveride720.
+
+## [9.203.0] — Canonical SQLite connection handling: memory FTS store (part of #636)
+
+Second increment of #636 (standardize SQLite connection handling), after the
+embeddings store in 9.199.0. `memory.py`'s SQLite FTS5 fallback opened bare
+`sqlite3.connect()` handles and closed them by hand, so an exception between open
+and close leaked the connection and its write lock.
+
+- The four FTS sites — `_init_fts`, the `store_memory` FTS write, the
+  `search_memory` FTS query, and the FTS branch of the stats helper — now open
+  through `kernel.persistence.connect` as a context manager
+  (`with persistence.connect(_DB_PATH) as conn:`), which commits on success,
+  rolls back on error, and **always** closes, with the project-wide 10s
+  busy-timeout (vs sqlite's 5s default on a bare connect). Behavior is otherwise
+  unchanged — same FTS5 schema, same MATCH query and ranking — and the existing
+  ChromaDB / pgvector backends and their fallback order are untouched.
+
+`memory` is now recorded as an adopter of the `persistence` kernel module
+(regenerated `KERNEL_ADOPTION.md`). Remaining #636 stores still to convert:
+`documents.py`, `decision_record.py` (+ its Finding #3 migration-logging).
+Does **not** close #636. Raised by @crashoveride720.
+
+## [9.202.0] — Goals panel: show a newly added goal immediately (#643)
+
+Adding a goal from the panel's **Goals** section (`+ ADD`) created the goal
+(it was in `patterns.db` and the log), but the card kept showing `0 ACTIVE` /
+`No goals yet.` with the input and button stuck disabled — so it looked like the
+add had failed, and users retried or assumed it was broken. Switching tabs or
+reloading revealed the goal that was already there.
+
+- The goal create / cancel / delete handlers called `_fetchLiveData()`, which
+  only patches the live DOM (and only full-renders when the area count changes) —
+  it never rebuilds the Goals card. They now call `_fetchAndRender()` (the same
+  helper the toggle/dropdown handlers use), forcing a re-render so the new goal
+  shows and the input + `+ ADD` button are restored immediately. Cancel and
+  delete refresh the list the same way.
+
+Frontend-only; root-caused and proposed by @epajfl00 (#643).
+
+## [9.201.0] — Camera DIAG: stop the false "fix Google Nest" warning with no Nest cameras (#650)
+
+The Command Center camera **DIAG** overlay showed a red warning telling the user
+to fix Google Nest SDM credentials whenever HA had no `nest`-platform camera
+entities — even on a setup that uses only Reolink / Synology / ONVIF cameras and
+has nothing to do with Nest. The selected camera worked fine; the warning was
+pure noise.
+
+- The "HA CAMERAS" line now shows a neutral **"no Nest cameras (N/A)"** note
+  instead of a red error when no Nest entities are present. Having no Nest
+  cameras isn't a fault — JARVIS consumes whatever cameras HA exposes. The
+  per-tier probe below still reports the selected camera's real health on any
+  platform, so a genuine fault is still surfaced.
+
+Frontend-only; reported by @vinceefr (#650).
+
+## [9.200.0] — Supervisor API over Unix socket: fix deprecated-token repair (#652, #658)
+
+Home Assistant 2026.12 raises a repair — **"Deprecated use of the Supervisor API
+token"** (stops working in 2027.6.0) — because JARVIS's bootstrap called the
+Supervisor over TCP with `SUPERVISOR_TOKEN` (e.g. `GET /addons/core_piper/info`).
+Core itself now talks to the Supervisor over a Unix socket with no token, so any
+remaining token-over-TCP caller is flagged on every boot.
+
+- **Prefer the Unix socket.** `bootstrap._sup()` now routes through HA's Supervisor
+  Unix socket (`SUPERVISOR_SOCKET`, HA 2026.12+) with its own `aiohttp.UnixConnector`
+  and **no** `Authorization` header — the socket connection is authenticated by the
+  Supervisor. The legacy TCP + `SUPERVISOR_TOKEN` bearer path is kept only as a
+  fallback for older supported installs, so once the socket exists the deprecated
+  token is never sent and the repair clears.
+- **`is_supervised()`** now treats either `SUPERVISOR_SOCKET` or `SUPERVISOR_TOKEN`
+  as "supervised"; if neither is present `_sup()` returns a clear no-access result
+  instead of silently attempting a tokenless request.
+
+Transport/auth only — `_sup()`'s `(status, body|None)` return, parsing, logging and
+error-swallowing are unchanged, so add-on discovery/install/start/restart (Piper,
+Whisper, openWakeWord), the voice download, Wyoming reload and pipeline setup all
+behave exactly as before. Reported by @epajfl00 (#652); fix proposed by
+@crashoveride720 (#658).
+
+## [9.199.0] — Canonical SQLite connection handling: embeddings store (part of #636)
+
+First increment of #636 (standardize SQLite connection handling). The document
+vector store (`embeddings.py`) opened bare `sqlite3.connect()` handles and closed
+them by hand, so any exception between open and close leaked the connection and
+its write lock — the exact class of fragility #636 is about.
+
+- **Deterministic cleanup.** `init_store`, `forget_source`, `store_vectors`,
+  `vector_count`, and `search_vectors` now open through `kernel.persistence.connect`
+  as a context manager (`with persistence.connect(_DB_PATH) as conn:`), which
+  commits on success, rolls back on error, and **always** closes — so a mid-write
+  failure can no longer wedge the store with a leaked handle.
+- **Consistent busy-timeout.** Routing through `persistence.connect` gives the
+  store the project-wide 10s busy-timeout (vs sqlite's 5s default on a bare
+  connect), so a concurrent writer backs off instead of failing `database is
+  locked` immediately. Behavior is otherwise unchanged (same SQL, same scoring).
+
+Scoped deliberately to the embeddings store so the conversion stays reviewable;
+the remaining stores (`memory.py`, `documents.py`, `decision_record.py`) and the
+broader busy-timeout / transaction convergence are left as follow-up increments
+for @crashoveride720 / the maintainer to steer. Does **not** close #636.
+
 ## [9.198.0] — Memory & embeddings correctness: pgvector fallback + per-model isolation (#635)
 
 Two retrieval-correctness fixes (reported with source findings by @crashoveride720).

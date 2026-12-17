@@ -25,7 +25,7 @@ _REDACT_KEYS = {
     "api_key", "groq_api_key", "gemini_api_key", "anthropic_api_key",
     "openai_api_key", "llm_api_key", "token", "access_token", "refresh_token",
     "client_secret", "client_id", "password", "secret", "notify_service",
-    "floor_plan_address", "imap_user", "dsn",
+    "floor_plan_address", "imap_user", "dsn", "step_up_pin",
 }
 
 
@@ -166,6 +166,21 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
     except Exception as exc:
         diag["connectivity_error"] = str(exc)
 
+    # Turn latency (#725): recent per-turn timing records (provider vs.
+    # incomplete-retry vs. tool-exec vs. total, iteration/attempt counts, and
+    # whether the overall deadline cut the turn short) plus the resolved voice /
+    # long-form deadlines. Timings only — no prompts, entity_ids or credentials.
+    try:
+        from .. import turn_budget, jarvis_config
+        cfg = jarvis_config.get_all()
+        diag["turn_latency"] = {
+            "voice_deadline_s": turn_budget.resolve_deadline_s(cfg, True),
+            "longform_deadline_s": turn_budget.resolve_deadline_s(cfg, False),
+            "recent": turn_budget.recent(limit=10),
+        }
+    except Exception as exc:
+        diag["turn_latency_error"] = str(exc)
+
     # Rough entity/domain counts (no entity_ids — could reveal layout)
     try:
         from collections import Counter
@@ -229,6 +244,16 @@ async def async_get_config_entry_diagnostics(hass, entry) -> dict:
         diag["authority_parity"] = block
     except Exception as exc:
         diag["authority_parity_error"] = str(exc)[:200]
+
+    # Presence-follow shadow ("the house follows you"). The tally that gates a later
+    # PRESENCE_FOLLOW_ENFORCE flip: how often a follow would have fired (media /
+    # lights), by person and room, plus the enforce/shadow/enabled state so an empty
+    # tally reads as "no moves yet" vs "the shadow is off". Read-only.
+    try:
+        from .. import presence_follow as _pf
+        diag["presence_follow"] = _redact(_pf.follow_summary(hass))
+    except Exception as exc:
+        diag["presence_follow_error"] = str(exc)[:200]
 
     # Token-usage breakdown — session totals plus a per-tier and per-model split
     # of the measured LLM usage (TC4 + Tranche 1 tier attribution), so "how much

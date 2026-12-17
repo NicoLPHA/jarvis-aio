@@ -198,6 +198,32 @@ _PATHS: dict[str, dict] = {
                        "record",
         },
     },
+    # Presses a button entity (button.press) — issue #678. A momentary one-shot
+    # actuator with no deterministic end-state, so the same shape as
+    # run_scene_or_script: routed through the universal actuator seam
+    # (execute_actuator) → WorldModel context + actuation event, authority-gated,
+    # no verify/outcome. Plan FULL: the press runs *through* the kernel planner as
+    # a one-step aexecute_plan whose run_step performs the awaited service call,
+    # exactly as control_device / run_scene do. Authority FULL (G4b): gated on the
+    # kernel authority engine's verdict (enforced_decision, max-restriction) — a
+    # button can trigger anything a confirm-gate would guard — fail-safe to allow
+    # on an engine fault.
+    "press_button": {
+        "module": "agent.py",
+        "contracts": {
+            "world_model": {"stage": "parity", "evidence": "actuation.context"},
+            "authority": {"stage": "full", "evidence": "enforced_decision"},
+            # event FULL (H): consumed by the cross-path thrash reactor.
+            "event": {"stage": "full", "evidence": "actuation.emit_event"},
+            "plan": {"stage": "full", "evidence": "execute_actuator"},
+        },
+        "na": {
+            "situation": "a button press is imperative, not a situation lifecycle",
+            "verify": "a button press has no single deterministic end-state to "
+                      "read back",
+            "outcome": "no single expected end-state — no actuator outcome record",
+        },
+    },
     # Mode directive whose entry applies a mode scene (mode_scene). No
     # single-entity context (so no world_model) and no deterministic end-state
     # (so no verify/outcome); the target is the mode. Plan FULL: the directive's
@@ -449,6 +475,10 @@ _NON_ACTUATOR_TOOLS: frozenset[str] = frozenset({
     # changes no home state, the same class as create_automation below.
     "calendar_create_event",
     "read_email", "look_at_camera", "who_do_you_see", "where_last_seen",
+    # listen_to_camera captures a bounded window of a camera's audio and
+    # transcribes it (#552 listen half) — a read, like look_at_camera: it
+    # commands no device and changes no home state.
+    "listen_to_camera",
     "usual_times", "search_documents", "ingest_documents",
     # memory / preferences
     "remember", "ignore_entity", "unignore_entity",
@@ -478,6 +508,12 @@ _NON_ACTUATOR_TOOLS: frozenset[str] = frozenset({
     # as relay_message and send_notification. It queues and delivers words; it
     # commands no device and changes no home state.
     "notify_when_seen",
+    # play_music starts entertainment audio on a Music Assistant speaker via
+    # music_assistant.play_media (#593). Like relay_message and the announce/TTS
+    # paths, it drives a house speaker — it commands no safety-relevant device
+    # (no lock, switch, cover or climate) and changes no protected home state,
+    # so it is not a kernel actuation path.
+    "play_music",
 })
 
 

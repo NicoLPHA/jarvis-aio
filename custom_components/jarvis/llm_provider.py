@@ -24,6 +24,8 @@ import contextvars
 import json
 import logging
 import re
+import threading
+import time
 from abc import ABC, abstractmethod
 from collections import deque
 from typing import Any, Optional
@@ -545,6 +547,187 @@ def _message_reasoning(message) -> str:
     return ""
 
 
+# ─── OpenAI Responses-API tool calling (#680) ────────────────────────────────
+# Newer OpenAI models (the gpt-5 / gpt-6 generation, e.g. gpt-6-luna) are served
+# through the Responses API and REJECT the Chat Completions ``tools`` parameter —
+# the request comes back with a 400 that names the ``tools``/``tool_choice``
+# parameter or points at the Responses endpoint. The old behaviour read that as
+# "this model can't call tools", silently dropped every tool, and answered in
+# prose ("0 tool(s) available") — so JARVIS could no longer control the home
+# (#680). These helpers let the provider re-issue the SAME tools-bearing turn on
+# the Responses API, which such models DO support, and translate the request and
+# reply back into the Chat-Completions shapes the agent loop already speaks, so
+# nothing above the provider has to change. Models proven to need this are cached
+# process-wide so later turns skip the doomed Chat Completions attempt.
+_RESPONSES_API_MODELS: set[str] = set()
+
+
+def _openai_wants_responses_api(exc: Exception) -> bool:
+    """True when a Chat Completions 400 means "use the Responses API / this model
+    doesn't accept the ``tools`` parameter here" — i.e. the model CAN call tools,
+    just via a different request shape. Distinct from a genuine no-tool-capability
+    model (:func:`agent._is_tool_unsupported_error`), which should answer in prose.
+
+    Matches either an explicit Responses-API pointer or a parameter-level rejection
+    that NAMES the ``tools`` / ``tool_choice`` parameter (quoted, as OpenAI formats
+    it), so an unquoted "tool calling is not supported with this model" from a
+    truly tool-less model does NOT route here (it would just fail on Responses too).
+    """
+    s = str(exc).lower()
+    if ("responses api" in s or "responses.create" in s or "/v1/responses" in s
+            or "use the responses" in s or "in the responses endpoint" in s
+            or "only supported in the responses" in s
+            or "supported in the responses api" in s):
+        return True
+    param_reject = ("unsupported parameter" in s or "unsupported_parameter" in s
+                    or "not supported with this model" in s
+                    or "is not supported in" in s)
+    names_tools = ("'tools'" in s or '"tools"' in s
+                   or "'tool_choice'" in s or '"tool_choice"' in s
+                   or "parameter: 'tools'" in s or "parameter `tools`" in s)
+    return bool(param_reject and names_tools)
+
+
+def _rget(obj: Any, key: str, default: Any = None) -> Any:
+    """Read ``key`` off an SDK object (attribute) or a plain dict (item). The
+    Responses SDK returns typed objects; fakes and raw JSON return dicts."""
+    if obj is None:
+        return default
+    if isinstance(obj, dict):
+        return obj.get(key, default)
+    return getattr(obj, key, default)
+
+
+def _stringify_content(content: Any) -> str:
+    """Flatten a Chat-Completions ``content`` (str, or a list of typed parts) to
+    plain text for a Responses ``input`` message. Tool-use turns are text; a
+    multimodal part with no text is dropped (the Responses path is only taken for
+    a tools rejection, an edge where text fidelity is what matters)."""
+    if content is None:
+        return ""
+    if isinstance(content, str):
+        return content
+    if isinstance(content, (list, tuple)):
+        parts = []
+        for p in content:
+            if isinstance(p, dict):
+                t = p.get("text")
+                if t:
+                    parts.append(str(t))
+            elif isinstance(p, str):
+                parts.append(p)
+        return "\n".join(parts)
+    return str(content)
+
+
+def _responses_tools_from_chat(tools: Optional[list]) -> list:
+    """Translate Chat-Completions tool schemas (``{"type":"function","function":
+    {name,description,parameters}}``) into the Responses API's FLAT function shape
+    (``{"type":"function","name",...}``). A tool already in the flat shape, or any
+    non-function tool, is passed through unchanged."""
+    out: list = []
+    for t in tools or []:
+        if not isinstance(t, dict):
+            continue
+        fn = t.get("function")
+        if t.get("type") == "function" and isinstance(fn, dict):
+            entry = {
+                "type": "function",
+                "name": fn.get("name"),
+                "description": fn.get("description") or "",
+                "parameters": fn.get("parameters") or {"type": "object", "properties": {}},
+            }
+            if fn.get("strict") is not None:
+                entry["strict"] = fn["strict"]
+            out.append(entry)
+        else:
+            out.append(t)
+    return out
+
+
+def _responses_input_from_messages(messages: Optional[list]) -> list:
+    """Translate Chat-Completions ``messages`` into Responses API ``input`` items,
+    preserving the tool-call round-trip so a multi-step agentic loop keeps working:
+
+    * ``role: tool`` → ``function_call_output`` keyed by the originating ``call_id``;
+    * an assistant turn carrying ``tool_calls`` → one ``function_call`` item per
+      call (same ``call_id``), plus any assistant note as a message;
+    * every other turn → a plain ``{role, content}`` message with text content.
+    """
+    out: list = []
+    for m in messages or []:
+        if not isinstance(m, dict):
+            continue
+        role = m.get("role")
+        content = m.get("content")
+        tool_calls = m.get("tool_calls")
+        if role == "tool":
+            out.append({
+                "type": "function_call_output",
+                "call_id": m.get("tool_call_id") or m.get("id") or "",
+                "output": content if isinstance(content, str)
+                else (json.dumps(content) if content is not None else ""),
+            })
+            continue
+        if role == "assistant" and tool_calls:
+            note = content if isinstance(content, str) else _stringify_content(content)
+            if note and note.strip():
+                out.append({"role": "assistant", "content": note})
+            for tc in tool_calls:
+                fn = (tc.get("function") or {}) if isinstance(tc, dict) else {}
+                args = fn.get("arguments")
+                if not isinstance(args, str):
+                    args = json.dumps(args or {})
+                out.append({
+                    "type": "function_call",
+                    "call_id": (tc.get("id") if isinstance(tc, dict) else "") or "",
+                    "name": fn.get("name") or "",
+                    "arguments": args,
+                })
+            continue
+        out.append({"role": role or "user", "content": _stringify_content(content)})
+    return out
+
+
+def _parse_responses_result(resp: Any) -> dict:
+    """Turn a Responses API result into the same dict the Chat Completions path
+    returns (``text`` / ``tool_calls`` / ``raw`` / ``finish_reason`` / ``reasoning``),
+    reading the ``output`` item list defensively across SDK objects and dicts."""
+    text_parts: list[str] = []
+    tool_calls: list[dict] = []
+    for item in (_rget(resp, "output") or []):
+        itype = _rget(item, "type")
+        if itype == "function_call":
+            tool_calls.append({
+                "id": _rget(item, "call_id") or _rget(item, "id") or "",
+                "name": _rget(item, "name") or "",
+                "args": _safe_parse_tool_args(_rget(item, "arguments")),
+            })
+        elif itype in ("message", None):
+            content = _rget(item, "content")
+            if isinstance(content, str):
+                text_parts.append(content)
+            elif isinstance(content, (list, tuple)):
+                for c in content:
+                    if _rget(c, "type") in ("output_text", "text", "input_text", None):
+                        t = _rget(c, "text")
+                        if t:
+                            text_parts.append(str(t))
+    text = "".join(text_parts).strip()
+    if not text:
+        ot = _rget(resp, "output_text")
+        if isinstance(ot, str):
+            text = ot.strip()
+    status = _rget(resp, "status")
+    return {
+        "text": text,
+        "tool_calls": tool_calls,
+        "raw": resp,
+        "finish_reason": "stop" if status in (None, "completed") else str(status),
+        "reasoning": _message_reasoning(resp),
+    }
+
+
 class OpenAIProvider(LLMProvider):
     """OpenAI, Azure OpenAI, or any OpenAI-compatible endpoint (Ollama, vLLM, etc)."""
     name = "openai"
@@ -566,8 +749,14 @@ class OpenAIProvider(LLMProvider):
 
     def chat(self, messages, tools=None, max_tokens=512, temperature=0.7, model_override=None,
               thinking=None, run_state=None):
+        model = model_override or self.model
+        # #680: a model already proven to need the Responses API for tools skips
+        # the doomed Chat Completions attempt on every later turn.
+        if tools and model in _RESPONSES_API_MODELS:
+            return self._chat_via_responses(
+                messages, tools, max_tokens, temperature, model, thinking)
         kwargs: dict[str, Any] = {
-            "model": model_override or self.model,
+            "model": model,
             "messages": messages,
             "max_tokens": max_tokens,
             "temperature": temperature,
@@ -596,6 +785,18 @@ class OpenAIProvider(LLMProvider):
                         and ("unsupported" in msg or "deprecated" in msg)):
                     kwargs.pop("temperature", None)
                     continue
+                if tools and _openai_wants_responses_api(exc):
+                    # #680: the model rejects the Chat Completions ``tools``
+                    # parameter — it's a Responses-API model (e.g. gpt-6-luna).
+                    # Re-issue the SAME tools-bearing turn on the Responses API
+                    # (which it DOES support) and remember it so later turns go
+                    # straight there instead of silently dropping every tool.
+                    _RESPONSES_API_MODELS.add(model)
+                    _LOGGER.info(
+                        "OpenAI model '%s' rejects Chat Completions tools — "
+                        "re-issuing on the Responses API", model)
+                    return self._chat_via_responses(
+                        messages, tools, max_tokens, temperature, model, thinking)
                 raise
         choice = resp.choices[0]
         if (not choice.message.tool_calls and not (choice.message.content or "").strip()
@@ -634,6 +835,66 @@ class OpenAIProvider(LLMProvider):
             "finish_reason": getattr(choice, "finish_reason", None),
             "reasoning": _message_reasoning(choice.message),
         }
+
+    def _chat_via_responses(self, messages, tools, max_tokens, temperature,
+                            model, thinking=None):
+        """Issue a tools-bearing turn on the OpenAI Responses API and return the
+        SAME dict shape :meth:`chat` returns, so the agent's tool loop is unchanged
+        (#680). Used for models that reject the Chat Completions ``tools`` param.
+
+        Raises an actionable error when the installed ``openai`` package predates
+        the Responses API (``client.responses``), so the failure is a clear
+        "update / pick a tool-capable model" message rather than a silent
+        tool-less degradation."""
+        responses = getattr(self._client, "responses", None)
+        if responses is None or not hasattr(responses, "create"):
+            raise RuntimeError(
+                f"model '{model}' requires the OpenAI Responses API for tool "
+                f"calling, but the installed openai package is too old (needs "
+                f">= 1.66). Update the integration's dependencies, or select a "
+                f"tool-capable Chat Completions model."
+            )
+        kwargs: dict[str, Any] = {
+            "model": model,
+            "input": _responses_input_from_messages(messages),
+            "max_output_tokens": max_tokens,
+            "temperature": temperature,
+            "tools": _responses_tools_from_chat(tools),
+            "tool_choice": "auto",
+        }
+        extra = self._extra_body(thinking)
+        if extra:
+            kwargs["extra_body"] = extra
+        import time as _time
+        _t0 = _time.perf_counter()
+        for _attempt in range(3):
+            try:
+                resp = responses.create(**kwargs)
+                break
+            except Exception as exc:
+                # Mirror the Chat Completions path: adapt a rejected parameter once
+                # each rather than keeping a per-model list. A reasoning model may
+                # reject a non-default temperature or the tool_choice hint.
+                msg = str(exc).lower()
+                if ("temperature" in kwargs and "temperature" in msg
+                        and ("unsupported" in msg or "does not support" in msg
+                             or "deprecated" in msg)):
+                    kwargs.pop("temperature", None)
+                    continue
+                if ("tool_choice" in kwargs and "tool_choice" in msg
+                        and ("unsupported" in msg or "not supported" in msg)):
+                    kwargs.pop("tool_choice", None)
+                    continue
+                if ("max_output_tokens" in kwargs and "max_output_tokens" in msg
+                        and ("unsupported" in msg or "unknown" in msg
+                             or "unexpected" in msg)):
+                    kwargs.pop("max_output_tokens", None)
+                    continue
+                raise
+        result = _parse_responses_result(resp)
+        _log_call_latency(self.name, model, _time.perf_counter() - _t0, bool(tools))
+        _record_usage_shadow(resp, self.name, model, tier=getattr(self, "tier", ""))
+        return result
 
     def _extra_body(self, thinking: Optional[bool] = None) -> dict:
         """Provider-specific request extras. Empty for vanilla OpenAI."""
@@ -911,6 +1172,140 @@ OLLAMA_WARM_TIMEOUT = 600.0
 OLLAMA_NUM_CTX = 8192
 OLLAMA_TIMEOUT = 120.0  # seconds
 
+# ── Ollama overload resilience (503 "server busy") ───────────────────────────
+# Ollama serves a bounded number of requests at once and queues the rest; when
+# that queue overruns it answers HTTP 503 "server busy, please try again.
+# maximum pending requests exceeded". JARVIS fans out many local calls — one per
+# camera for vision, plus classifier / reasoning / review / embeddings — which
+# can overrun a modest Ollama queue. On the conversation path a 503 counts as a
+# failure, and two in a row trip the connectivity breaker OPEN → JARVIS drops to
+# local-only mode and refuses anything that needs the LLM. Two defences, both
+# Ollama-only (cloud backends untouched) and best-effort (any internal fault
+# degrades to the prior behaviour):
+#   1. a process-wide concurrency gate caps how many Ollama calls JARVIS keeps in
+#      flight, so it stops overrunning the server's queue at the source;
+#   2. a short bounded backoff retries a transient 503 instead of surfacing it as
+#      a hard failure that would trip the breaker.
+# The gate ceiling is generous so it never throttles ordinary use — it only
+# clips a runaway fan-out — and is configurable via ``ollama_max_concurrency``
+# (<= 0 → unlimited, the old behaviour).
+OLLAMA_MAX_CONCURRENCY_DEFAULT = 8
+# If every in-flight slot stays busy this long, stop waiting and proceed ungated
+# rather than tie up a Home Assistant executor thread indefinitely (issue #378);
+# the 503 backoff below is the remaining safety net.
+OLLAMA_GATE_WAIT_CAP_S = 10.0
+OLLAMA_BUSY_MAX_RETRIES = 3
+OLLAMA_BUSY_BACKOFF_BASE_S = 0.25
+OLLAMA_BUSY_BACKOFF_CAP_S = 1.5
+
+_OLLAMA_BUSY_MARKERS = (
+    "server busy",
+    "maximum pending requests",
+    "pending requests exceeded",
+    "please try again",
+)
+
+
+def _is_ollama_busy_error(exc) -> bool:
+    """True if ``exc`` is a *transient* Ollama overload (HTTP 503 "server busy /
+    maximum pending requests exceeded") that clears as in-flight requests drain —
+    as opposed to a hard failure (auth, bad model, connection refused). Matches
+    the 503 status and/or Ollama's busy text, defensively (status attr names vary
+    across client versions)."""
+    status = getattr(exc, "status_code", None) or getattr(exc, "status", None)
+    if status == 503:
+        return True
+    msg = str(getattr(exc, "message", "") or exc).lower()
+    if "503" in msg and any(m in msg for m in ("busy", "pending", "try again")):
+        return True
+    return any(m in msg for m in _OLLAMA_BUSY_MARKERS)
+
+
+def _configured_ollama_concurrency() -> int:
+    """The in-flight ceiling for Ollama calls, from ``ollama_max_concurrency``
+    (default :data:`OLLAMA_MAX_CONCURRENCY_DEFAULT`). ``<= 0`` means unlimited.
+    Best-effort: any config fault falls back to the default."""
+    try:
+        from . import jarvis_config
+        n = int(jarvis_config.get("ollama_max_concurrency",
+                                  OLLAMA_MAX_CONCURRENCY_DEFAULT))
+        return n if n > 0 else 0
+    except Exception:
+        return OLLAMA_MAX_CONCURRENCY_DEFAULT
+
+
+class _OllamaConcurrencyGate:
+    """Process-wide limiter on concurrent Ollama HTTP calls. The ceiling is read
+    fresh on each acquire (so a config change takes effect without a restart, and
+    tests can set it) via :func:`_configured_ollama_concurrency`. A ceiling of 0
+    means unlimited — :meth:`slot` is then a no-op. Waiting for a slot is capped
+    (:data:`OLLAMA_GATE_WAIT_CAP_S`): past the cap the call proceeds ungated so a
+    stuck request can never deadlock the gate or hold an executor thread forever
+    (issue #378). Entirely best-effort."""
+
+    def __init__(self) -> None:
+        self._cond = threading.Condition()
+        self._in_flight = 0
+
+    @contextlib.contextmanager
+    def slot(self):
+        acquired = False
+        try:
+            limit = _configured_ollama_concurrency()
+            if limit > 0:
+                with self._cond:
+                    deadline = time.monotonic() + OLLAMA_GATE_WAIT_CAP_S
+                    while self._in_flight >= limit:
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            break  # proceed ungated rather than block forever
+                        self._cond.wait(remaining)
+                    self._in_flight += 1
+                    acquired = True
+        except Exception:  # noqa: BLE001 — throttling must never break a call
+            acquired = False
+        try:
+            yield
+        finally:
+            if acquired:
+                try:
+                    with self._cond:
+                        self._in_flight -= 1
+                        self._cond.notify()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+_OLLAMA_GATE = _OllamaConcurrencyGate()
+
+
+def _run_with_ollama_resilience(call):
+    """Run ``call`` — a zero-arg thunk performing one Ollama chat round-trip —
+    under the concurrency gate with a short bounded backoff on a transient 503
+    "server busy". A non-busy error propagates immediately; the last 503
+    propagates once the retries are spent (so a genuinely saturated server still
+    fails rather than hanging). Kept provider-free so the policy is unit-testable
+    without an HTTP client."""
+    last_busy: Optional[Exception] = None
+    with _OLLAMA_GATE.slot():
+        for attempt in range(OLLAMA_BUSY_MAX_RETRIES + 1):
+            try:
+                return call()
+            except Exception as exc:  # noqa: BLE001 — re-raised unless it's a 503
+                if attempt < OLLAMA_BUSY_MAX_RETRIES and _is_ollama_busy_error(exc):
+                    last_busy = exc
+                    delay = min(OLLAMA_BUSY_BACKOFF_BASE_S * (2 ** attempt),
+                                OLLAMA_BUSY_BACKOFF_CAP_S)
+                    _LOGGER.debug(
+                        "Ollama busy (503) — backoff %.2fs then retry %d/%d",
+                        delay, attempt + 1, OLLAMA_BUSY_MAX_RETRIES)
+                    time.sleep(delay)
+                    continue
+                raise
+    if last_busy is not None:  # pragma: no cover — loop returns or raises first
+        raise last_busy
+    raise RuntimeError("unreachable")  # pragma: no cover
+
 
 def _normalize_keep_alive(raw) -> object:
     """Normalise an ``ollama_keep_alive`` config value for the Ollama request.
@@ -1020,8 +1415,13 @@ class OllamaProvider(OpenAIProvider):
     def chat(self, messages, tools=None, max_tokens=512, temperature=0.7, model_override=None,
              thinking=None, run_state=None):
         try:
-            result = super().chat(messages, tools, max_tokens, temperature, model_override,
-                                  thinking, run_state)
+            # Run the base OpenAI-compatible round-trip under the Ollama overload
+            # gate + 503 backoff (self-throttle so a camera-vision fan-out can't
+            # overrun Ollama's queue and 503 the voice turn into local-only mode).
+            result = _run_with_ollama_resilience(
+                lambda: super(OllamaProvider, self).chat(
+                    messages, tools, max_tokens, temperature, model_override,
+                    thinking, run_state))
         except Exception as exc:
             # A known Ollama bug: on larger Gemma 4 (26b/31b) older Ollama builds
             # fail to escape double quotes inside tool-call arguments and raise
@@ -1086,6 +1486,20 @@ class OllamaProvider(OpenAIProvider):
 
 # ─── Gemini (Google GenAI Interactions API) ──────────────────────────────────
 
+
+# Antigravity preview identifiers select an agent, not a Gemini model. The
+# google-genai Interactions API accepts an agent parameter for those identifiers;
+# JARVIS currently has no dedicated Antigravity adapter/agent contract, so fail
+# explicitly instead of making a malformed model= request.
+class UnsupportedProviderConfigurationError(ValueError):
+    """Raised when a provider/model combination is explicitly unsupported."""
+
+
+def _is_antigravity_agent_identifier(value: str) -> bool:
+    value = str(value or "").strip().lower()
+    return "antigravity" in value and ("preview" in value or value.endswith("-latest"))
+
+
 class GeminiProvider(LLMProvider):
     """Google Gemini through the native Interactions API.
 
@@ -1096,6 +1510,12 @@ class GeminiProvider(LLMProvider):
     name = "gemini"
 
     def __init__(self, api_key: str, model: str, base_url: Optional[str] = None):
+        if _is_antigravity_agent_identifier(model):
+            raise UnsupportedProviderConfigurationError(
+                f"'{model}' is an Antigravity agent identifier, not a Gemini model. "
+                "JARVIS's Gemini provider uses model= with the Interactions API; "
+                "select a supported Gemini model or add a dedicated Antigravity adapter."
+            )
         super().__init__(api_key, model, base_url)
         try:
             from google import genai
@@ -1124,6 +1544,8 @@ class GeminiProvider(LLMProvider):
 
     def chat(self, messages, tools=None, max_tokens=512, temperature=0.7, model_override=None,
               thinking=None, run_state=None):
+        import time as _time
+
         state = run_state if run_state is not None else {}
         system_instruction = self._system_instruction(messages)
         continuation = self._is_continuation(messages, state)
@@ -1156,8 +1578,14 @@ class GeminiProvider(LLMProvider):
             generation_config["thinking_level"] = "high"
         elif thinking is False:
             generation_config["thinking_level"] = "minimal"
+        selected_model = model_override or self.model
+        if _is_antigravity_agent_identifier(selected_model):
+            raise UnsupportedProviderConfigurationError(
+                f"'{selected_model}' is an Antigravity agent identifier, not a Gemini model. "
+                "Select a supported Gemini model; Antigravity requires a dedicated agent adapter."
+            )
         kwargs: dict[str, Any] = {
-            "model": model_override or self.model,
+            "model": selected_model,
             "input": input_items,
             "generation_config": generation_config,
         }
@@ -1174,8 +1602,18 @@ class GeminiProvider(LLMProvider):
             kwargs["previous_interaction_id"] = previous_interaction_id
 
         active_generation_config = generation_config
+        started = _time.perf_counter()
+        attempt_count = 0
+        incomplete_retry_s = 0.0   # #725: time spent in the output-budget retry
+        from . import turn_budget as _tb
+
+        def _create_interaction(call_kwargs):
+            nonlocal attempt_count
+            attempt_count += 1
+            return self._client.interactions.create(**call_kwargs)
+
         try:
-            resp = self._client.interactions.create(**kwargs)
+            resp = _create_interaction(kwargs)
         except Exception as exc:
             # Not every model accepts "minimal" (ai.google.dev/gemini-api/docs/
             # thinking) — some reject it with "thinking level" (space), others
@@ -1190,22 +1628,36 @@ class GeminiProvider(LLMProvider):
                 # thinking-levels table supports it, and omitting it entirely
                 # would leave thinking on by default, defeating the toggle.
                 retry_config = dict(generation_config, thinking_level="low")
-                resp = self._client.interactions.create(**{**kwargs, "generation_config": retry_config})
+                resp = _create_interaction({**kwargs, "generation_config": retry_config})
                 active_generation_config = retry_config
             else:
                 raise
         if self._is_incomplete(resp):
-            retry_config = dict(
-                active_generation_config,
-                max_output_tokens=max(max_tokens * 4, 2048),
-            )
-            resp = self._client.interactions.create(
-                **{**kwargs, "generation_config": retry_config}
-            )
-            if self._is_incomplete(resp):
-                raise RuntimeError(
-                    "Gemini interaction remained incomplete after output-budget retry"
+            # #725: the output-budget retry is a SECOND provider call. When the
+            # turn's overall deadline (threaded in via run_state) has already
+            # passed, don't start it — return the incomplete response's partial
+            # text rather than risk another full HTTP round-trip the caller no
+            # longer has time for. With no deadline set the behaviour is
+            # unchanged: retry once, and raise if it's still incomplete.
+            if _tb.deadline_passed(state):
+                _LOGGER.debug(
+                    "Gemini incomplete-response retry skipped — turn deadline "
+                    "reached (%s/%s)", self.name, selected_model,
                 )
+            else:
+                _retry_t0 = _time.perf_counter()
+                retry_config = dict(
+                    active_generation_config,
+                    max_output_tokens=max(max_tokens * 4, 2048),
+                )
+                resp = _create_interaction(
+                    {**kwargs, "generation_config": retry_config}
+                )
+                incomplete_retry_s = _time.perf_counter() - _retry_t0
+                if self._is_incomplete(resp):
+                    raise RuntimeError(
+                        "Gemini interaction remained incomplete after output-budget retry"
+                    )
         if self._is_terminal_failure(resp):
             status = self._status_value(resp)
             raise RuntimeError(f"Gemini interaction failed with status: {status}")
@@ -1220,7 +1672,24 @@ class GeminiProvider(LLMProvider):
                     "name": getattr(step, "name", ""),
                     "args": getattr(step, "arguments", {}) or {},
                 })
-        _record_usage_shadow(resp, self.name, model_override or self.model,
+        elapsed = _time.perf_counter() - started
+        # #725: feed this call's phase timings to the turn budget via run_state —
+        # provider_s is the non-retry provider time, incomplete_retry_s the
+        # output-budget retry. The agent loop absorbs these per iteration.
+        _tb.record_provider_timing(
+            state,
+            provider_s=max(0.0, elapsed - incomplete_retry_s),
+            incomplete_retry_s=incomplete_retry_s,
+            attempts=attempt_count,
+        )
+        _log_call_latency(
+            self.name, selected_model, elapsed, had_tools=bool(tools)
+        )
+        _LOGGER.debug(
+            "Gemini interaction attempts: %s/%s attempts=%d elapsed_ms=%d",
+            self.name, selected_model, attempt_count, int(elapsed * 1000),
+        )
+        _record_usage_shadow(resp, self.name, selected_model,
                              tier=getattr(self, "tier", ""))
         return {
             "text": (getattr(resp, "output_text", "") or "").strip(),
@@ -1613,6 +2082,10 @@ def create_provider(
 
     try:
         return cls(api_key=api_key, model=model, base_url=base_url)
+    except UnsupportedProviderConfigurationError:
+        # Explicit configuration errors must reach the caller. Falling back to
+        # Groq here would silently route a Gemini slot to the wrong provider.
+        raise
     except Exception as exc:
         _LOGGER.error(
             "Failed to create provider '%s' (%s). Falling back to Groq.",

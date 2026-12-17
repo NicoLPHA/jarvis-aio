@@ -21,6 +21,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Optional
 
+from .kernel import persistence
 from .paths import config_path_str
 
 _LOGGER = logging.getLogger(__name__)
@@ -80,14 +81,11 @@ def _init_fts():
     """Initialize FTS5 virtual table in the existing JARVIS database."""
     global _fts_available
     try:
-        import sqlite3
-        conn = sqlite3.connect(_DB_PATH)
-        conn.execute("""
-            CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
-            USING fts5(content, metadata, timestamp)
-        """)
-        conn.commit()
-        conn.close()
+        with persistence.connect(_DB_PATH) as conn:
+            conn.execute("""
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_fts
+                USING fts5(content, metadata, timestamp)
+            """)
         _fts_available = True
         _LOGGER.info("JARVIS memory: FTS5 fallback initialized")
         return True
@@ -113,16 +111,71 @@ def _ensure_initialized():
 
 # ── Public API ───────────────────────────────────────────────────────────────
 
+# Requester-scoped recall (audit §5C). Transcript recall used to return the
+# globally-nearest memories regardless of who stored them, so one resident's
+# query could surface another resident's past conversation. With this ON (the
+# shipped safe default; CATEGORY_SAFETY kill-switch in the Governance tab), a
+# memory is recalled for a requester only when it is the requester's own, has no
+# resolved owner (legacy / unidentified speaker → shared), or sits in the shared
+# "primary" bucket — never another *identified* resident's private transcript.
+# OFF reverts to the prior household-wide recall. This filters RETRIEVAL only;
+# nothing is ever deleted. enforcement.py registers it as the owner's kill-switch.
+MEMORY_REQUESTER_SCOPE_ENFORCE = True
+
+
+def _shared_subject() -> str:
+    """The shared/unknown memory-owner bucket (identity.DEFAULT_PERSONAL_SUBJECT)."""
+    try:
+        from .identity import DEFAULT_PERSONAL_SUBJECT
+        return DEFAULT_PERSONAL_SUBJECT
+    except Exception:
+        return "primary"
+
+
+def _visible_to(stored_person: str, requester: str) -> bool:
+    """Whether a memory owned by ``stored_person`` may be recalled for
+    ``requester`` (the resolved speaker subject). An empty ``requester``
+    (admin / unidentified caller, e.g. the memory panel) disables scoping. A
+    memory with no owner (legacy, or an unidentified speaker's turn) and the
+    shared bucket are visible to everyone; one owned by a *different* identified
+    resident is hidden. Pure; never raises."""
+    if not requester:
+        return True
+    sp = (stored_person or "").strip()
+    if not sp:
+        return True
+    return sp == requester or sp == _shared_subject()
+
+
+def _scope_memories(memories: list[dict], requester: str, k: int) -> list[dict]:
+    """Apply requester visibility, drop the internal ``person`` field, and
+    truncate to ``k``. With an empty ``requester`` nothing is filtered."""
+    out: list[dict] = []
+    for m in memories:
+        if requester and not _visible_to(m.get("person", ""), requester):
+            continue
+        m.pop("person", None)
+        out.append(m)
+        if len(out) >= k:
+            break
+    return out
+
+
 def store_memory(
     text: str,
     *,
     role: str = "user",
     device_id: str = "",
     conversation_id: str = "",
+    person: str = "",
 ) -> bool:
     """
     Store a conversation turn in long-term memory.
     Called from conversation.py after each user/assistant message.
+
+    ``person`` is the resolved owner subject (see identity.subject_for); it scopes
+    later recall so one resident's query can't surface another's transcripts. Empty
+    means unattributed → stored as shared, recallable by anyone (no regression).
     """
     if not text or len(text.strip()) < 5:
         return False
@@ -135,6 +188,7 @@ def store_memory(
         "role": role,
         "device_id": device_id or "",
         "conversation_id": conversation_id or "",
+        "person": person or "",
         "timestamp": ts,
     }
 
@@ -161,14 +215,12 @@ def store_memory(
 
     if _fts_available:
         try:
-            import sqlite3, json
-            conn = sqlite3.connect(_DB_PATH)
-            conn.execute(
-                "INSERT INTO memory_fts (content, metadata, timestamp) VALUES (?, ?, ?)",
-                (text, json.dumps(metadata), ts),
-            )
-            conn.commit()
-            conn.close()
+            import json
+            with persistence.connect(_DB_PATH) as conn:
+                conn.execute(
+                    "INSERT INTO memory_fts (content, metadata, timestamp) VALUES (?, ?, ?)",
+                    (text, json.dumps(metadata), ts),
+                )
             return True
         except Exception as exc:
             _LOGGER.debug("FTS5 store failed: %s", exc)
@@ -180,16 +232,26 @@ def search_memory(
     query: str,
     k: int = 5,
     hours: Optional[int] = None,
+    requester: str = "",
 ) -> list[dict]:
     """
     Search long-term memory for relevant past conversations.
 
     Returns list of {"text": ..., "role": ..., "timestamp": ..., "score": ...}
+
+    ``requester`` is the resolved speaker subject (identity.subject_for). When set
+    and MEMORY_REQUESTER_SCOPE_ENFORCE is ON, recall is scoped to that person plus
+    shared/legacy memories (audit §5C). Empty (the default, and the memory panel's
+    admin search) returns the prior household-wide behaviour.
     """
     if not query:
         return []
 
     _ensure_initialized()
+
+    scope_req = requester if (MEMORY_REQUESTER_SCOPE_ENFORCE and requester) else ""
+    # Over-fetch when scoping so post-filtering still yields up to k results.
+    fetch_k = min(k * 4, 50) if scope_req else k
 
     if _pgvector_available:
         # #635: memory_pgvector.search() is fail-soft — it catches connection /
@@ -200,7 +262,12 @@ def search_memory(
         # backends. (A single failed query must NOT disable pgvector globally.)
         try:
             from . import memory_pgvector
-            memories = memory_pgvector.search(query, k=k, hours=hours)
+            # Pass requester only when actually scoping, so the no-scope path stays
+            # byte-identical for callers/fakes that predate the kwarg.
+            if scope_req:
+                memories = memory_pgvector.search(query, k=k, hours=hours, requester=scope_req)
+            else:
+                memories = memory_pgvector.search(query, k=k, hours=hours)
             if memories:
                 return memories
             _LOGGER.debug("pgvector search returned no results; trying local memory fallback")
@@ -216,7 +283,7 @@ def search_memory(
 
             results = _collection.query(
                 query_texts=[query],
-                n_results=min(k, 20),
+                n_results=min(fetch_k, 50),
                 where=where,
             )
 
@@ -231,21 +298,21 @@ def search_memory(
                         "role": meta.get("role", ""),
                         "timestamp": meta.get("timestamp", ""),
                         "score": round(1.0 - dist, 3),  # cosine distance → similarity
+                        "person": meta.get("person", ""),
                     })
-            return memories
+            return _scope_memories(memories, scope_req, k)
         except Exception as exc:
             _LOGGER.debug("ChromaDB search failed: %s", exc)
 
     if _fts_available:
         try:
             import sqlite3, json
-            conn = sqlite3.connect(_DB_PATH)
-            conn.row_factory = sqlite3.Row
-            # FTS5 MATCH query
-            query_clean = " OR ".join(query.split()[:8])  # limit query terms
-            sql = "SELECT content, metadata, rank FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?"
-            rows = conn.execute(sql, (query_clean, k)).fetchall()
-            conn.close()
+            with persistence.connect(_DB_PATH) as conn:
+                conn.row_factory = sqlite3.Row
+                # FTS5 MATCH query
+                query_clean = " OR ".join(query.split()[:8])  # limit query terms
+                sql = "SELECT content, metadata, rank FROM memory_fts WHERE memory_fts MATCH ? ORDER BY rank LIMIT ?"
+                rows = conn.execute(sql, (query_clean, fetch_k)).fetchall()
 
             memories = []
             for row in rows:
@@ -259,20 +326,22 @@ def search_memory(
                     "role": meta.get("role", ""),
                     "timestamp": meta.get("timestamp", ""),
                     "score": round(abs(row["rank"]) * 0.1, 3) if row["rank"] else 0,
+                    "person": meta.get("person", ""),
                 })
-            return memories
+            return _scope_memories(memories, scope_req, k)
         except Exception as exc:
             _LOGGER.debug("FTS5 search failed: %s", exc)
 
     return []
 
 
-def get_conversation_context(query: str, k: int = 3) -> str:
+def get_conversation_context(query: str, k: int = 3, requester: str = "") -> str:
     """
     Format retrieved memories as a context string for the system prompt.
-    Called from conversation.py before each LLM call.
+    Called from conversation.py before each LLM call. ``requester`` scopes recall
+    to the speaking resident (audit §5C); empty keeps the prior behaviour.
     """
-    memories = search_memory(query, k=k)
+    memories = search_memory(query, k=k, requester=requester)
     if not memories:
         return ""
 
@@ -311,10 +380,8 @@ def get_memory_stats() -> dict:
             pass
     elif _fts_available:
         try:
-            import sqlite3
-            conn = sqlite3.connect(_DB_PATH)
-            row = conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()
-            conn.close()
+            with persistence.connect(_DB_PATH) as conn:
+                row = conn.execute("SELECT COUNT(*) FROM memory_fts").fetchone()
             stats["backend"] = "fts5"
             stats["total_memories"] = row[0] if row else 0
         except Exception:

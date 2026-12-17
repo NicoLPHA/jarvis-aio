@@ -200,6 +200,71 @@ def _emit_identity_authz_parity(hass, cap, baseline, *, area_id=None):
         pass
 
 
+# ── assertion-tier shadow (MCU Tranche 1 — "never recognition alone") ──────────
+# The identity->authz rungs act on WHO is asking + their confidence, but not on HOW
+# that identity was established. A SECURITY action (unlock/disarm/garage) currently
+# clears the gate on a passively-recognised face just as it would on an explicit
+# authentication. This shadow measures that gap: for each SECURITY action it resolves
+# the live principal, derives the assertion tier from the identity method, and
+# logs + counts the cases where that tier is BELOW authentication — i.e. where a
+# future "SECURITY requires authentication" rule WOULD change the outcome. Pure
+# observe-only; changes nothing (default_policy still ignores req.assertion). The
+# tally is in-memory (resets on restart); the WARNING log is the durable evidence a
+# later owner-gated enforce flip would be earned against. Kill-switch below.
+ASSERTION_TIER_SHADOW = True
+_ASSERTION_SHADOW_KEY = "_assertion_tier_shadow"
+
+
+def _assertion_shadow_store(hass):
+    return hass.data.setdefault(DOMAIN, {}).setdefault(
+        _ASSERTION_SHADOW_KEY,
+        {"security_total": 0, "security_under_authentication": 0,
+         "by_tier": {}, "by_capability": {}})
+
+
+def _emit_assertion_tier_parity(hass, cap, baseline, *, area_id=None):
+    """For a SECURITY capability backed by a KNOWN requester, derive the assertion
+    tier of the live principal and log + count when it is below AUTHENTICATION —
+    where a "SECURITY requires authentication" rule would hold an action the current
+    identity-blind gate lets through on a recognised face. Observe-only; never raises
+    into the actuator path. Kill-switch: :data:`ASSERTION_TIER_SHADOW`."""
+    if not ASSERTION_TIER_SHADOW or baseline is None:
+        return
+    try:
+        from . import identity as _identity
+        from .kernel import authority as A
+        if A.sensitivity(cap) != A.SECURITY:
+            return
+        ident = _identity.quick_identify(hass, area_id=area_id)
+        if not (ident and ident.known):
+            return    # unidentified — the identity-blind gate already handles it
+        who = _identity.normalize(ident.person)
+        method = getattr(ident, "method", "") or ""
+        # Fold in any live step-up proof: a deliberate PIN lifts a recognised
+        # principal from RECOGNITION to AUTHENTICATION (step_up_auth, 9.230.0).
+        try:
+            from . import step_up_auth
+            tier = step_up_auth.effective_tier(hass, who, method)
+        except Exception:
+            tier = A.assertion_tier(method)
+        store = _assertion_shadow_store(hass)
+        store["security_total"] += 1
+        store["by_tier"][tier] = store["by_tier"].get(tier, 0) + 1
+        if A.assertion_rank(tier) < A.assertion_rank(A.ASSERTION_AUTHENTICATION):
+            store["security_under_authentication"] += 1
+            store["by_capability"][cap] = store["by_capability"].get(cap, 0) + 1
+            _LOGGER.warning(
+                "assertion-tier(shadow): SECURITY %s is backed only by '%s' of %s "
+                "— requiring authentication would hold it (observe-only)",
+                cap, tier, who or "<unknown>")
+        else:
+            _LOGGER.debug(
+                "assertion-tier(shadow): SECURITY %s backed by '%s' of %s — meets "
+                "authentication (observe-only)", cap, tier, who or "<unknown>")
+    except Exception:   # pragma: no cover - observe-only, never disrupts actuation
+        pass
+
+
 # identity -> authz ENFORCE (MCU Tranche 1 — foundation trust). The parity rung
 # above proved, log-only, that resolving WHO is asking changes the engine's verdict
 # on real traffic. This rung makes that resolution bite — but only ever to TIGHTEN.
@@ -282,10 +347,54 @@ def record_control_parity(hass, domain: str, service: str, *, allowed: bool,
         # unchanged.
         if identity is None:
             _emit_identity_authz_parity(hass, cap, decision)
+            _emit_assertion_tier_parity(hass, cap, decision)
         return decision
     except Exception as exc:  # never affect the actuator path
         _LOGGER.debug("authority parity record failed: %s", exc)
         return None
+
+
+# SECURITY ⇒ authentication ENFORCE (step-up Increment 2). The assertion-tier SHADOW
+# has shown, log-only, which SECURITY actions clear the gate on passive recognition
+# alone. This rung makes that bite — but only ever to TIGHTEN, only for SECURITY
+# capabilities, only on the identity-blind path the shadow measured, and only when the
+# live principal COULD have stepped up (a PIN is configured) and hasn't. DEFAULT OFF:
+# ships behaviour-identical to the shadow; the owner flips it from the panel Governance
+# tab when they want it. Fail-safe everywhere — a fault never blocks a legitimate action.
+ASSERTION_AUTHENTICATION_ENFORCE = False
+
+
+def _require_authentication(hass, cap, ok, identity=None):
+    """Tighten a SECURITY capability's outcome to a hold when the live principal is
+    below the AUTHENTICATION tier and a step-up PIN is configured for them. Returns the
+    (possibly tightened) ``ok`` — only ever True→False, never loosens, never raises.
+    No-op unless :data:`ASSERTION_AUTHENTICATION_ENFORCE` is on. Scoped to the
+    identity-blind path (``identity is None``) so it enforces exactly what the shadow
+    measures. Fails OPEN when no PIN is configured, so it can never lock anyone out of a
+    home that never set one up."""
+    if not ASSERTION_AUTHENTICATION_ENFORCE or not ok or identity is not None:
+        return ok
+    try:
+        from .kernel import authority as A
+        if A.sensitivity(cap) != A.SECURITY:
+            return ok
+        from . import identity as _identity, step_up_auth
+        ident = _identity.quick_identify(hass)
+        if not (ident and ident.known):
+            return ok                       # unidentified — identity-blind gate stands
+        who = _identity.normalize(ident.person)
+        method = getattr(ident, "method", "") or ""
+        if A.assertion_rank(step_up_auth.effective_tier(hass, who, method)) >= \
+                A.assertion_rank(A.ASSERTION_AUTHENTICATION):
+            return ok                       # already authenticated — passes
+        if not step_up_auth.can_authenticate(who):
+            return ok                       # no PIN to require — fail open
+        _LOGGER.warning(
+            "assertion-auth ENFORCE: %s held — %s is backed only by passive "
+            "recognition; a step-up PIN is required", cap, who or "<unknown>")
+        return False
+    except Exception:   # pragma: no cover - fail-safe, never blocks on a fault
+        return ok
 
 
 def enforced_decision(hass, domain: str, service: str, *, legacy_ok: bool,
@@ -313,14 +422,14 @@ def enforced_decision(hass, domain: str, service: str, *, legacy_ok: bool,
     enforce_this = AUTHORITY_ENFORCE and (
         AUTHORITY_ENFORCE_ALL or cap in AUTHORITY_ENFORCE_CAPABILITIES)
     if not enforce_this:
-        return legacy_ok, decision
+        return _require_authentication(hass, cap, legacy_ok, identity), decision
     if decision is None:
-        return legacy_ok, decision          # fail-safe: never block on a fault
+        return _require_authentication(hass, cap, legacy_ok, identity), decision   # fail-safe
     try:
         from .kernel import authority as A
         engine_allows = (decision.decision == A.ALLOW)
     except Exception:   # pragma: no cover - defensive, fail-safe
-        return legacy_ok, decision
+        return _require_authentication(hass, cap, legacy_ok, identity), decision
     effective_ok = bool(legacy_ok) and engine_allows
     # identity -> authz ENFORCE (Tranche 1): when the caller resolved no requester,
     # also tighten by the live principal. Only runs when the identity-blind gate
@@ -345,12 +454,25 @@ def enforced_decision(hass, domain: str, service: str, *, legacy_ok: bool,
             "authority ENFORCE: %s held for confirmation by the kernel engine "
             "(decision=%s, reason=%s) — the legacy gate would have allowed it",
             cap, decision.decision, getattr(decision, "reason", ""))
-    return effective_ok, decision
+    return _require_authentication(hass, cap, effective_ok, identity), decision
 
 
 def parity_summary(hass) -> dict:
-    """The current engine-vs-gate agreement tally (for diagnostics/panel)."""
+    """The current engine-vs-gate agreement tally (for diagnostics/panel), plus the
+    assertion-tier shadow counts when any have accrued (MCU Tranche 1)."""
     try:
-        return _parity(hass).summary()
+        out = _parity(hass).summary()
     except Exception:
-        return {}
+        out = {}
+    try:
+        shadow = (hass.data.get(DOMAIN) or {}).get(_ASSERTION_SHADOW_KEY)
+        if shadow:
+            out["assertion_tier_shadow"] = {
+                "security_total": shadow.get("security_total", 0),
+                "security_under_authentication": shadow.get("security_under_authentication", 0),
+                "by_tier": dict(shadow.get("by_tier", {})),
+                "by_capability": dict(shadow.get("by_capability", {})),
+            }
+    except Exception:
+        pass
+    return out

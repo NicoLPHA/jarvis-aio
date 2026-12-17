@@ -43,7 +43,7 @@ from .audio_routing import reply_targets
 from .database import save_message
 from .llm_provider import create_provider
 from .presence import presence_context_string
-from .tts_helper import resolve_tts_entity, async_announce
+from .tts_helper import resolve_tts_entity, async_announce, reply_tts_for_language
 
 
 # ── Multi-wake dedup ────────────────────────────────────────────────────────
@@ -309,6 +309,45 @@ async def async_setup_entry(
     async_add_entities([JarvisAgent(hass, config_entry, client)])
 
 
+# ── Room-aware command resolution (#675) ──────────────────────────────────────
+# A voice command often omits the place: "turn on the lights", "is it warm in
+# here", "play music". A butler standing in the room knows "here" means this room;
+# JARVIS should too. The per-turn context now tells the model which room it is
+# being addressed from (derived from the satellite's HA area), so an unqualified
+# command resolves to the CALLER'S room rather than guessing or sweeping the whole
+# house. When the room is unknown (a text/chat turn, or a satellite with no area
+# assigned), JARVIS is told to CONFIRM which room/entities before acting on a
+# command that would otherwise go house-wide — never to blast every light or
+# speaker by default. Pure context/guidance: it adds no tool and changes no
+# actuator; the model still chooses and the authority gate still applies.
+def _room_aware_context(area_name: str) -> str:
+    """The per-turn room-awareness guidance (#675). ``area_name`` non-empty →
+    "resolve an unqualified request to <room>"; empty → "room unknown, confirm
+    before acting house-wide". Pure; never raises."""
+    room = (area_name or "").strip()
+    if room:
+        return (
+            "## Where you're being addressed from\n"
+            f"You are being spoken to from the {room}. When a request names no "
+            f"place — \"turn on the lights\", \"is it warm in here\", \"play "
+            f"music\", \"lock up\" — it means the {room}: act there, and prefer "
+            f"entities in the {room} when resolving an unqualified device. Do not "
+            f"act house-wide for such a request unless the user names another area "
+            f"or clearly means the whole home (\"all the lights\", \"every room\", "
+            f"\"the whole house\")."
+        )
+    return (
+        "## Where you're being addressed from\n"
+        "The room this request came from is unknown (a text/chat turn, or a voice "
+        "satellite with no Home Assistant area assigned). If a command names no "
+        "place and would otherwise affect many entities house-wide — all the "
+        "lights, every speaker — do NOT act house-wide by default: briefly ask "
+        "which room or which entities to use, then act once answered. A request "
+        "that already names a place, targets one specific entity, or clearly means "
+        "the whole home proceeds normally."
+    )
+
+
 class JarvisAgent(conversation.ConversationEntity):
     """
     JARVIS conversation agent — Groq-powered, HA home control.
@@ -375,7 +414,11 @@ class JarvisAgent(conversation.ConversationEntity):
         return self._opt(CONF_MODEL, DEFAULT_MODEL)
 
     def _honorific(self) -> str:
-        return self._opt(CONF_HONORIFIC, DEFAULT_HONORIFIC)
+        # #597: per-person, presence-aware form of address. Falls back to the
+        # global honorific (unchanged) when no per-person mapping applies.
+        from . import honorific
+        return honorific.resolve(self.hass, self.entry,
+                                 base=self._opt(CONF_HONORIFIC, DEFAULT_HONORIFIC))
 
     def _use_hass_api(self) -> bool:
         return bool(self._opt(CONF_USE_HASS_API, True))
@@ -484,7 +527,15 @@ class JarvisAgent(conversation.ConversationEntity):
             movie = self._rt_opt("movie_media_player", "") or ""
             if movie:
                 st = hass.states.get(movie)
-                if st is not None and str(st.state).lower() == "playing":
+                # The owner's designated TV/movie player: treat "on" as audible,
+                # not just "playing". Many TV integrations (SamsungTV, LG, …)
+                # report "on" while showing content and only flip to "playing"
+                # while casting — so a plain-"playing" check missed the exact case
+                # the reporter hit (TV on in the next room, its dialogue answered
+                # as a command). A TV the owner flagged as the movie player being
+                # ON is reason enough to tighten the ambient gate house-wide.
+                if st is not None and str(st.state).lower() in (
+                        "playing", "buffering", "on"):
                     return True
             if not device_id:
                 return False
@@ -507,11 +558,27 @@ class JarvisAgent(conversation.ConversationEntity):
                     if audio_routing.entity_area(hass, e) != area:
                         continue
                     st = hass.states.get(e)
-                    if st is not None and str(st.state).lower() == "playing":
+                    if st is not None and str(st.state).lower() in (
+                            "playing", "buffering"):
                         return True
         except Exception:
             pass
         return False
+
+    def _in_quiet_hours(self) -> bool:
+        """Whether the local time is inside the configured quiet window
+        (``observer_quiet_start`` → ``observer_quiet_end``, crossing midnight).
+        Used to tighten the relevance gate at night so ambient/TV speech a
+        satellite transcribes isn't answered aloud while the house is asleep.
+        Never raises."""
+        try:
+            from . import sleep_detection
+            return sleep_detection._in_quiet_hours(
+                str(self._rt_opt("observer_quiet_start", "22:00")),
+                str(self._rt_opt("observer_quiet_end", "07:00")),
+            )
+        except Exception:
+            return False
 
     def _satellite_speaker(self, device_id: str) -> str | None:
         """
@@ -637,6 +704,90 @@ class JarvisAgent(conversation.ConversationEntity):
 
         context_block = "\n\n## Current context (live data)\n" + "\n".join(ctx_parts)
         return context_block.replace("{honorific}", self._honorific())
+
+    # ── Room-aware command resolution (#675) ──────────────────────────────────
+    def _caller_area_name(self, user_input) -> str:
+        """Friendly name of the HA area the addressing voice device is in, or ''.
+        Resolves the satellite's room the same way music routing does: the HA
+        device's ``area_id`` first, then the satellite entity's area as a fallback.
+        Never raises."""
+        hass = self.hass
+        device_id = getattr(user_input, "device_id", None)
+        if device_id:
+            try:
+                from homeassistant.helpers import device_registry as dr, area_registry as ar
+                dev = dr.async_get(hass).async_get(device_id)
+                aid = getattr(dev, "area_id", None) if dev else None
+                if aid:
+                    area = ar.async_get(hass).async_get_area(aid)
+                    nm = (getattr(area, "name", None) or "").strip()
+                    if nm:
+                        return nm
+            except Exception:
+                pass
+        sat = getattr(user_input, "satellite_id", None)
+        if sat:
+            try:
+                from . import music
+                aid = music._area_of(hass, sat)
+                if aid:
+                    nm = (music._area_name(hass, aid) or "").strip()
+                    if nm:
+                        return nm
+            except Exception:
+                pass
+        return ""
+
+    def _caller_area_context(self, user_input) -> str:
+        """Per-turn room-awareness block (#675): tell the model which room it is
+        being addressed from so an unqualified command resolves there, and — when
+        the room is unknown — to confirm rather than act house-wide. Default on;
+        the ``room_aware_commands`` config key set false reverts to the prior
+        location-agnostic behavior (returns ''). Never raises."""
+        try:
+            from . import jarvis_config
+            v = jarvis_config.get("room_aware_commands", True)
+            if v is False or (isinstance(v, str)
+                              and v.strip().lower() in ("false", "0", "off", "no")):
+                return ""
+        except Exception:
+            pass
+        try:
+            area = self._caller_area_name(user_input)
+            # Diagnostic (#675 follow-up): make the resolved caller room — and the
+            # device_id / satellite_id it was resolved from — visible, so an owner can
+            # confirm whether the satellite's area is actually reaching JARVIS. Enable
+            # with `logger: custom_components.jarvis: debug`.
+            _LOGGER.debug(
+                "room-aware: addressed from %s (device_id=%s, satellite_id=%s)",
+                repr(area) if area else "<unknown room>",
+                getattr(user_input, "device_id", None),
+                getattr(user_input, "satellite_id", None))
+            return _room_aware_context(area)
+        except Exception:
+            return ""
+
+    def _note_speaker_whereabouts(self, user_input) -> None:
+        """Voice-ID the speaker and record their room for whereabouts fusion: who
+        just spoke, from which room (the satellite's area). Fires only when identity
+        is established by face or voice (not presence alone — that would be circular)
+        and the caller's room is known. Gated by the whereabouts kill-switch. Never
+        raises — purely a best-effort presence signal."""
+        try:
+            from . import presence
+            if not presence._whereabouts_enabled():
+                return
+            room = self._caller_area_name(user_input)
+            if not room:
+                return
+            from . import identity
+            ident = identity.resolve(
+                self.hass, device_id=getattr(user_input, "device_id", None))
+            method = getattr(ident, "method", "") or ""
+            if ident and ident.known and ("face" in method or "voice" in method):
+                presence.note_speaker_location(ident.person, room)
+        except Exception:
+            pass
 
     # ── Conversation history ──────────────────────────────────────────────────
 
@@ -992,23 +1143,46 @@ class JarvisAgent(conversation.ConversationEntity):
         # KV-cache-stable across turns.
         live_context = self._live_context()
         turn_extra: list[str] = []
+        # #675: which room this command came from, so an unqualified request
+        # ("turn on the lights") resolves to the caller's room — or, when the room
+        # is unknown, is confirmed rather than acted on house-wide. First in the
+        # tail so it leads the live context.
+        _room_ctx = self._caller_area_context(user_input)
+        if _room_ctx:
+            turn_extra.append(_room_ctx)
+        # Voice-ID the speaker → whereabouts: when face/voice identifies who is
+        # speaking, record that they are in the room they spoke from (the
+        # satellite's area), the freshest per-person location fix.
+        self._note_speaker_whereabouts(user_input)
         history   = self._history(cid)
         await self._maybe_seed_history(cid, history)
 
         history.append({"role": "user", "content": user_input.text})
         save_message("user", user_input.text, device_id=cid)
 
+        # v9.235.0 (audit §5C): resolve the speaker's subject once so each turn is
+        # STORED under its owner AND RECALLED scoped to that owner — one resident's
+        # recall no longer surfaces another identified resident's transcripts.
+        _mem_subject = ""
+        try:
+            from . import identity as _identity
+            _mem_subject = _identity.subject_for(_identity.resolve(
+                self.hass, device_id=getattr(user_input, "device_id", None)))
+        except Exception:
+            _mem_subject = ""
+
         # v5.6.1: Store user message in long-term memory
         try:
             from .memory import store_memory, get_conversation_context
             await self.hass.async_add_executor_job(
                 lambda: store_memory(user_input.text, role="user",
-                    device_id=user_input.device_id or "", conversation_id=cid)
+                    device_id=user_input.device_id or "", conversation_id=cid,
+                    person=_mem_subject)
             )
             # Retrieve relevant past context and carry it in the per-turn tail
             # (not the system prompt) so the cache-stable prefix is preserved.
             mem_context = await self.hass.async_add_executor_job(
-                get_conversation_context, user_input.text, 3,
+                get_conversation_context, user_input.text, 3, _mem_subject,
             )
             if mem_context:
                 turn_extra.append(mem_context)
@@ -1117,11 +1291,23 @@ class JarvisAgent(conversation.ConversationEntity):
         # heuristic — and surfaced in the chat panel as the empty-speech error
         # "(JARVIS returned no text.)". The presence gate above is voice-only
         # (``if device_id``) for the same reason.
+        # Tighten the gate to STRICT (drop input carrying no command/question/
+        # device/"jarvis" signal) when media is playing nearby OR during quiet
+        # hours. Both are cases where un-addressed speech a satellite transcribes
+        # is almost certainly ambient (the TV/movie, or someone asleep with it on)
+        # rather than a command — and answering it aloud, especially casting a
+        # reply to a speaker at night, is exactly the reported failure. A real
+        # command (a verb, a question word, a device noun, or "Jarvis") still
+        # passes in strict mode, so a genuine late-night request is never dropped.
         _media_near = self._media_playing_near(device_id)
+        _quiet = self._in_quiet_hours()
+        _strict_gate = _media_near or _quiet
         if (device_id and not _is_call and self._opt("relevance_gate", True)
-                and not _is_addressed_to_jarvis(user_input.text, strict=_media_near)):
-            jarvis_log("GATE", f"ignored ambient input{' (media playing)' if _media_near else ''}: '{user_input.text.strip()[:60]}'")
-            _LOGGER.info("JARVIS relevance gate: ignored '%s' (media_near=%s)", user_input.text.strip()[:80], _media_near)
+                and not _is_addressed_to_jarvis(user_input.text, strict=_strict_gate)):
+            _why = " (media playing)" if _media_near else (" (quiet hours)" if _quiet else "")
+            jarvis_log("GATE", f"ignored ambient input{_why}: '{user_input.text.strip()[:60]}'")
+            _LOGGER.info("JARVIS relevance gate: ignored '%s' (media_near=%s quiet=%s)",
+                         user_input.text.strip()[:80], _media_near, _quiet)
             ir = intent.IntentResponse(language=user_input.language)
             ir.async_set_speech("")  # silence — do not respond to ambient speech
             return conversation.ConversationResult(response=ir, conversation_id=cid)
@@ -1147,7 +1333,8 @@ class JarvisAgent(conversation.ConversationEntity):
             # when JARVIS's output_language is Auto and the system is English.
             _req_lang = getattr(user_input, "language", None)
             local_result = None if _direct else await try_local(
-                self.hass, user_input.text, honorific, lang=_req_lang)
+                self.hass, user_input.text, honorific, lang=_req_lang,
+                device_id=getattr(user_input, "device_id", None))
 
             if local_result and local_result.handled:
                 response_text = local_result.text
@@ -1362,8 +1549,13 @@ class JarvisAgent(conversation.ConversationEntity):
                                 speaker = cand
                                 break
                     if speaker and not speaker.startswith("assist_satellite."):
-                        tts_ent = resolve_tts_entity(
+                        # #718: a non-English turn speaks with the engine +
+                        # voice of the pipeline for its language, not with the
+                        # English Jarvis voice of the preferred pipeline.
+                        tts_ent, reply_voice, reply_lang = reply_tts_for_language(
                             self.hass, self._opt("tts_engine", "auto"),
+                            getattr(user_input, "language", None),
+                            getattr(self, "entity_id", None),
                         )
                         sp = self.hass.states.get(speaker)
                         sp_reachable = sp is not None and sp.state not in (
@@ -1385,6 +1577,8 @@ class JarvisAgent(conversation.ConversationEntity):
                                     self.hass, response_text,
                                     tts_ent, [speaker],
                                     context="reply",
+                                    voice=reply_voice,
+                                    language=reply_lang,
                                 )
                             )
                             cast_routed = True
@@ -1437,11 +1631,13 @@ class JarvisAgent(conversation.ConversationEntity):
                 pass
             _LOGGER.debug("JARVIS → %s", response_text[:120])
 
-            # Store assistant response in long-term memory
+            # Store assistant response in long-term memory (same owner as the turn
+            # it answers, so scoped recall keeps the pair together — audit §5C).
             try:
                 await self.hass.async_add_executor_job(
                     lambda: store_memory(response_text, role="assistant",
-                        device_id=user_input.device_id or "", conversation_id=cid)
+                        device_id=user_input.device_id or "", conversation_id=cid,
+                        person=_mem_subject)
                 )
             except Exception:
                 pass
