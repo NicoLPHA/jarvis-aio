@@ -2440,6 +2440,7 @@ async def ws_get_enforcement(
         connection.send_error(msg["id"], "enforcement_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/get_shadow_evidence",
 })
@@ -2476,6 +2477,7 @@ async def ws_get_shadow_evidence(
         connection.send_error(msg["id"], "shadow_evidence_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/step_up_authenticate",
     vol.Required("person"): str,
@@ -2509,6 +2511,7 @@ async def ws_step_up_authenticate(
         connection.send_error(msg["id"], "step_up_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/step_up_status",
 })
@@ -2530,6 +2533,7 @@ async def ws_step_up_status(
         connection.send_error(msg["id"], "step_up_status_failed", str(exc))
 
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/step_up_set_pin",
     vol.Optional("person"): str,
@@ -2919,6 +2923,7 @@ async def ws_list_models(hass: HomeAssistant, connection, msg) -> None:
             },
         )
 
+@websocket_api.require_admin
 @websocket_api.websocket_command({
     vol.Required("type"): "jarvis/fast_chat_status",
 })
